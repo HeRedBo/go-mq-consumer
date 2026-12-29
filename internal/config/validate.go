@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Validate 校验配置中的必填项与取值范围，并一次性汇总所有问题。
@@ -15,6 +16,13 @@ func (c *Config) Validate() error {
 
 	if strings.TrimSpace(c.App.Name) == "" {
 		add("app.name is required")
+	}
+	if strings.TrimSpace(c.App.ShutdownTimeout) == "" {
+		add("app.shutdown_timeout is required")
+	} else if d, err := time.ParseDuration(c.App.ShutdownTimeout); err != nil {
+		add("app.shutdown_timeout must be a valid duration")
+	} else if d <= 0 {
+		add("app.shutdown_timeout must be greater than 0")
 	}
 
 	switch strings.ToLower(c.Log.Level) {

@@ -5,24 +5,35 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
+	"time"
+
+	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/HeRedBo/go-mq-consumer/internal/config"
+	"github.com/HeRedBo/go-mq-consumer/internal/consumer"
+	"github.com/HeRedBo/go-mq-consumer/internal/handler"
 	"github.com/HeRedBo/go-mq-consumer/internal/observability"
+	"github.com/HeRedBo/go-mq-consumer/internal/rabbitmq"
 )
 
-// Run 加载并校验配置，然后输出启动日志。
-// ctx 预留给后续阶段的生命周期控制；stdout 用于日志输出，stderr 用于错误输出。
+// Run 加载配置、连接 RabbitMQ 并启动单协程消费循环。
+// ctx 取消时消费者优雅退出；stdout 用于日志输出，stderr 保留给调用方输出返回的错误。
 func Run(ctx context.Context, configPath string, stdout, stderr io.Writer) error {
 	cfg, err := config.Load(configPath)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
 		return err
 	}
 
 	logger, err := observability.NewLogger(cfg.Log.Level, cfg.Log.Format, stdout)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
 		return err
+	}
+
+	shutdownTimeout, err := time.ParseDuration(cfg.App.ShutdownTimeout)
+	if err != nil {
+		logger.Error("invalid app.shutdown_timeout", "error", err)
+		return fmt.Errorf("parse app.shutdown_timeout: %w", err)
 	}
 
 	logger.Info("consumer starting",
@@ -33,5 +44,50 @@ func Run(ctx context.Context, configPath string, stdout, stderr io.Writer) error
 		"partition_count", cfg.Consumer.PartitionCount,
 	)
 
-	return nil
+	conn, err := rabbitmq.Connect(cfg.RabbitMQ)
+	if err != nil {
+		logger.Error("failed to connect rabbitmq", "error", err)
+		return err
+	}
+
+	ch, err := conn.Channel()
+	if err != nil {
+		logger.Error("failed to open rabbitmq channel", "error", err)
+		closeConnection(conn, logger)
+		return fmt.Errorf("open rabbitmq channel: %w", err)
+	}
+
+	if err := rabbitmq.DeclareQueue(ch, cfg.RabbitMQ.Queue); err != nil {
+		logger.Error("failed to declare queue", "queue", cfg.RabbitMQ.Queue, "error", err)
+		closeChannel(ch, logger)
+		closeConnection(conn, logger)
+		return err
+	}
+
+	h := handler.NewLogHandler(logger)
+	c := consumer.New(ch, conn, cfg.RabbitMQ.Queue, cfg.Consumer.Prefetch, shutdownTimeout, logger, h)
+
+	runErr := c.Run(ctx)
+	if runErr != nil {
+		logger.Error("consumer stopped with error", "error", runErr)
+	} else {
+		logger.Info("consumer stopped")
+	}
+
+	closeChannel(ch, logger)
+	closeConnection(conn, logger)
+
+	return runErr
+}
+
+func closeChannel(ch *amqp.Channel, logger *slog.Logger) {
+	if err := ch.Close(); err != nil {
+		logger.Warn("failed to close rabbitmq channel", "error", err)
+	}
+}
+
+func closeConnection(conn *amqp.Connection, logger *slog.Logger) {
+	if err := conn.Close(); err != nil {
+		logger.Warn("failed to close rabbitmq connection", "error", err)
+	}
 }

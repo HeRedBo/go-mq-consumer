@@ -23,6 +23,8 @@ type Config struct {
 type AppConfig struct {
 	Name string `yaml:"name"`
 	Env  string `yaml:"env"`
+	// ShutdownTimeout 是优雅退出截止时间，格式为 Go duration（如 8s）。
+	ShutdownTimeout string `yaml:"shutdown_timeout"`
 }
 
 // LogConfig 是日志配置。

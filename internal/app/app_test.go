@@ -12,6 +12,7 @@ import (
 const validConfig = `app:
   name: app-test
   env: qa
+  shutdown_timeout: 8s
 log:
   level: info
   format: text
@@ -38,12 +39,16 @@ func writeConfigFile(t *testing.T, content string) string {
 	return path
 }
 
-func TestRunSuccess(t *testing.T) {
-	path := writeConfigFile(t, validConfig)
+func TestRunConnectFailure(t *testing.T) {
+	path := writeConfigFile(t, strings.Replace(validConfig, "port: 5672", "port: 1", 1))
 
 	var stdout, stderr bytes.Buffer
-	if err := Run(context.Background(), path, &stdout, &stderr); err != nil {
-		t.Fatalf("Run() error = %v", err)
+	err := Run(context.Background(), path, &stdout, &stderr)
+	if err == nil {
+		t.Fatal("Run() error = nil, want connection error")
+	}
+	if !strings.Contains(err.Error(), "127.0.0.1:1") {
+		t.Errorf("Run() error = %q, want it to contain host:port", err)
 	}
 
 	out := stdout.String()
@@ -62,8 +67,8 @@ func TestRunSuccess(t *testing.T) {
 	}
 
 	for _, secret := range []string{"super-secret-password", "super-secret-dsn"} {
-		if strings.Contains(out, secret) {
-			t.Errorf("stdout = %q, must not contain sensitive value %q", out, secret)
+		if strings.Contains(out, secret) || strings.Contains(err.Error(), secret) {
+			t.Errorf("output/error = %q / %q, must not contain sensitive value %q", out, err, secret)
 		}
 	}
 	if stderr.Len() != 0 {
@@ -82,8 +87,8 @@ func TestRunMissingConfigFile(t *testing.T) {
 	if !strings.Contains(err.Error(), path) {
 		t.Errorf("Run() error = %q, want it to contain path %q", err, path)
 	}
-	if !strings.Contains(stderr.String(), path) {
-		t.Errorf("stderr = %q, want it to contain path %q", stderr.String(), path)
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want empty (caller prints returned error)", stderr.String())
 	}
 }
 
@@ -91,6 +96,7 @@ func TestRunInvalidConfig(t *testing.T) {
 	invalidConfig := `app:
   name: app-test
   env: qa
+  shutdown_timeout: 8s
 log:
   level: info
   format: text
@@ -118,11 +124,11 @@ consumer:
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("Run() error = %q, want it to contain %q", err, want)
 		}
-		if !strings.Contains(stderr.String(), want) {
-			t.Errorf("stderr = %q, want it to contain %q", stderr.String(), want)
-		}
 	}
 	if stdout.Len() != 0 {
 		t.Errorf("stdout = %q, want empty on failure", stdout.String())
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want empty (caller prints returned error)", stderr.String())
 	}
 }

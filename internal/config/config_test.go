@@ -9,36 +9,38 @@ import (
 )
 
 type validOptions struct {
-	name           string
-	env            string
-	level          string
-	format         string
-	host           string
-	port           int
-	vhost          string
-	username       string
-	password       string
-	queue          string
-	dsn            string
-	partitionCount int
-	prefetch       int
+	name            string
+	env             string
+	shutdownTimeout string
+	level           string
+	format          string
+	host            string
+	port            int
+	vhost           string
+	username        string
+	password        string
+	queue           string
+	dsn             string
+	partitionCount  int
+	prefetch        int
 }
 
 func defaultOptions() validOptions {
 	return validOptions{
-		name:           "go-mq-consumer",
-		env:            "dev",
-		level:          "info",
-		format:         "text",
-		host:           "127.0.0.1",
-		port:           5672,
-		vhost:          "/",
-		username:       "guest",
-		password:       "guest",
-		queue:          "example.queue",
-		dsn:            "user:password@tcp(127.0.0.1:3306)/go_mq_consumer?charset=utf8mb4&parseTime=true&loc=Local",
-		partitionCount: 64,
-		prefetch:       200,
+		name:            "go-mq-consumer",
+		env:             "dev",
+		shutdownTimeout: "8s",
+		level:           "info",
+		format:          "text",
+		host:            "127.0.0.1",
+		port:            5672,
+		vhost:           "/",
+		username:        "guest",
+		password:        "guest",
+		queue:           "example.queue",
+		dsn:             "user:password@tcp(127.0.0.1:3306)/go_mq_consumer?charset=utf8mb4&parseTime=true&loc=Local",
+		partitionCount:  64,
+		prefetch:        200,
 	}
 }
 
@@ -46,6 +48,7 @@ func (o validOptions) yaml() string {
 	return fmt.Sprintf(`app:
   name: %q
   env: %q
+  shutdown_timeout: %q
 log:
   level: %q
   format: %q
@@ -61,7 +64,7 @@ mysql:
 consumer:
   partition_count: %d
   prefetch: %d
-`, o.name, o.env, o.level, o.format, o.host, o.port, o.vhost, o.username, o.password, o.queue, o.dsn, o.partitionCount, o.prefetch)
+`, o.name, o.env, o.shutdownTimeout, o.level, o.format, o.host, o.port, o.vhost, o.username, o.password, o.queue, o.dsn, o.partitionCount, o.prefetch)
 }
 
 func writeTempConfig(t *testing.T, content string) string {
@@ -77,6 +80,7 @@ func TestLoadValidConfig(t *testing.T) {
 	o := defaultOptions()
 	o.name = "test-consumer"
 	o.env = "test"
+	o.shutdownTimeout = "15s"
 	o.queue = "orders.queue"
 	o.port = 5673
 	o.partitionCount = 32
@@ -87,8 +91,8 @@ func TestLoadValidConfig(t *testing.T) {
 		t.Fatalf("Load() error = %v", err)
 	}
 
-	if cfg.App.Name != "test-consumer" || cfg.App.Env != "test" {
-		t.Errorf("App = %+v, want name=test-consumer env=test", cfg.App)
+	if cfg.App.Name != "test-consumer" || cfg.App.Env != "test" || cfg.App.ShutdownTimeout != "15s" {
+		t.Errorf("App = %+v, want name=test-consumer env=test shutdown_timeout=15s", cfg.App)
 	}
 	if cfg.Log.Level != "info" || cfg.Log.Format != "text" {
 		t.Errorf("Log = %+v, want level=info format=text", cfg.Log)
@@ -177,6 +181,7 @@ func TestLoadMissingRequiredFieldsAggregated(t *testing.T) {
 
 	wantErrors := []string{
 		"app.name is required",
+		"app.shutdown_timeout is required",
 		"log.level must be one of debug, info, warn, error",
 		"log.format must be text or json",
 		"rabbitmq.host is required",
@@ -244,6 +249,26 @@ func TestLoadInvalidValues(t *testing.T) {
 			name:    "empty app name",
 			mutate:  func(o *validOptions) { o.name = "" },
 			wantErr: "app.name is required",
+		},
+		{
+			name:    "invalid shutdown timeout",
+			mutate:  func(o *validOptions) { o.shutdownTimeout = "abc" },
+			wantErr: "app.shutdown_timeout must be a valid duration",
+		},
+		{
+			name:    "shutdown timeout without unit",
+			mutate:  func(o *validOptions) { o.shutdownTimeout = "8" },
+			wantErr: "app.shutdown_timeout must be a valid duration",
+		},
+		{
+			name:    "zero shutdown timeout",
+			mutate:  func(o *validOptions) { o.shutdownTimeout = "0s" },
+			wantErr: "app.shutdown_timeout must be greater than 0",
+		},
+		{
+			name:    "negative shutdown timeout",
+			mutate:  func(o *validOptions) { o.shutdownTimeout = "-1s" },
+			wantErr: "app.shutdown_timeout must be greater than 0",
 		},
 		{
 			name:    "empty rabbitmq host",
