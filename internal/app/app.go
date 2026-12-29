@@ -17,7 +17,7 @@ import (
 	"github.com/HeRedBo/go-mq-consumer/internal/rabbitmq"
 )
 
-// Run 加载配置、连接 RabbitMQ 并启动单协程消费循环。
+// Run 加载配置、连接 RabbitMQ 并启动按 business_id 分区的消费循环。
 // ctx 取消时消费者优雅退出；stdout 用于日志输出，stderr 保留给调用方输出返回的错误。
 func Run(ctx context.Context, configPath string, stdout, stderr io.Writer) error {
 	cfg, err := config.Load(configPath)
@@ -65,7 +65,22 @@ func Run(ctx context.Context, configPath string, stdout, stderr io.Writer) error
 	}
 
 	h := handler.NewLogHandler(logger)
-	c := consumer.New(ch, conn, cfg.RabbitMQ.Queue, cfg.Consumer.Prefetch, shutdownTimeout, logger, h)
+	c, err := consumer.New(consumer.Options{
+		Channel:         ch,
+		Connection:      conn,
+		Queue:           cfg.RabbitMQ.Queue,
+		PartitionCount:  cfg.Consumer.PartitionCount,
+		Prefetch:        cfg.Consumer.Prefetch,
+		ShutdownTimeout: shutdownTimeout,
+		Logger:          logger,
+		Handler:         h,
+	})
+	if err != nil {
+		logger.Error("failed to create consumer", "error", err)
+		closeChannel(ch, logger)
+		closeConnection(conn, logger)
+		return err
+	}
 
 	runErr := c.Run(ctx)
 	if runErr != nil {

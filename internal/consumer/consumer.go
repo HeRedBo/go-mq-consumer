@@ -1,4 +1,4 @@
-// Package consumer 实现 Phase 1 的单 goroutine 同步串行消费。
+// Package consumer 实现按 business_id 分区的并发消费。
 package consumer
 
 import (
@@ -6,17 +6,45 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
+	"sync"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
+	"github.com/HeRedBo/go-mq-consumer/internal/ack"
 	"github.com/HeRedBo/go-mq-consumer/internal/handler"
 	"github.com/HeRedBo/go-mq-consumer/internal/message"
+	"github.com/HeRedBo/go-mq-consumer/internal/partition"
 )
 
-const maxBodyLogBytes = 256
+const (
+	consumerTag     = "go-mq-consumer"
+	maxBodyLogBytes = 256
+)
 
-// Consumer 单 goroutine 串行读取 Delivery、解析、调用 Handler 并手动 ACK。
+// Options 是创建 Consumer 所需的依赖与参数。
+type Options struct {
+	Channel         *amqp.Channel
+	Connection      *amqp.Connection
+	Queue           string
+	PartitionCount  int
+	Prefetch        int
+	ShutdownTimeout time.Duration
+	Logger          *slog.Logger
+	Handler         handler.Handler
+}
+
+// PartitionStat 是单个分区对外暴露的统计快照。
+type PartitionStat struct {
+	ID                     int
+	Length                 int
+	Processed              uint64
+	Failed                 uint64
+	LastProcessingDuration time.Duration
+}
+
+// Consumer 负责接收 Delivery、解析、路由到分区 channel，并管理分区执行器与 ACK 写协程的生命周期。
 type Consumer struct {
 	channel         *amqp.Channel
 	connection      *amqp.Connection
@@ -25,33 +53,81 @@ type Consumer struct {
 	shutdownTimeout time.Duration
 	logger          *slog.Logger
 	handler         handler.Handler
+	router          *partition.HashRouter
+	partitions      []*partition.Partition
 }
 
-// New 创建消费者。channel 与 connection 由调用方负责关闭，Consumer 自身不关闭它们。
-func New(
-	ch *amqp.Channel,
-	conn *amqp.Connection,
-	queue string,
-	prefetch int,
-	shutdownTimeout time.Duration,
-	logger *slog.Logger,
-	h handler.Handler,
-) *Consumer {
-	return &Consumer{
-		channel:         ch,
-		connection:      conn,
-		queue:           queue,
-		prefetch:        prefetch,
-		shutdownTimeout: shutdownTimeout,
-		logger:          logger,
-		handler:         h,
+// New 创建消费者。Channel 与 Connection 由调用方负责关闭，Consumer 自身不关闭它们。
+func New(opts Options) (*Consumer, error) {
+	if opts.Channel == nil {
+		return nil, errors.New("consumer: channel is required")
 	}
+	if opts.Connection == nil {
+		return nil, errors.New("consumer: connection is required")
+	}
+	if strings.TrimSpace(opts.Queue) == "" {
+		return nil, errors.New("consumer: queue is required")
+	}
+	if opts.PartitionCount < 1 {
+		return nil, errors.New("consumer: partition count must be at least 1")
+	}
+	if opts.Prefetch < 1 {
+		return nil, errors.New("consumer: prefetch must be at least 1")
+	}
+	if opts.ShutdownTimeout <= 0 {
+		return nil, errors.New("consumer: shutdown timeout must be greater than 0")
+	}
+	if opts.Logger == nil {
+		return nil, errors.New("consumer: logger is required")
+	}
+	if opts.Handler == nil {
+		return nil, errors.New("consumer: handler is required")
+	}
+
+	router, err := partition.NewHashRouter(opts.PartitionCount)
+	if err != nil {
+		return nil, fmt.Errorf("create partition router: %w", err)
+	}
+
+	partitions := make([]*partition.Partition, opts.PartitionCount)
+	for i := range partitions {
+		partitions[i] = partition.New(i, opts.Prefetch)
+	}
+
+	return &Consumer{
+		channel:         opts.Channel,
+		connection:      opts.Connection,
+		queue:           opts.Queue,
+		prefetch:        opts.Prefetch,
+		shutdownTimeout: opts.ShutdownTimeout,
+		logger:          opts.Logger,
+		handler:         opts.Handler,
+		router:          router,
+		partitions:      partitions,
+	}, nil
 }
 
-// Run 启动消费循环并阻塞，直到收到退出信号并完成在途消息处理，或连接/channel 异常关闭。
+// Stats 返回所有分区的统计快照，可在 Run 运行期间并发调用。
+func (c *Consumer) Stats() []PartitionStat {
+	stats := make([]PartitionStat, len(c.partitions))
+	for i, p := range c.partitions {
+		s := p.Stats()
+		stats[i] = PartitionStat{
+			ID:                     s.ID,
+			Length:                 s.Length,
+			Processed:              s.Processed,
+			Failed:                 s.Failed,
+			LastProcessingDuration: s.LastProcessingDuration,
+		}
+	}
+	return stats
+}
+
+// Run 启动接收循环、分区执行器与 ACK 写协程并阻塞，
+// 直到收到退出信号并完成在途消息处理，或连接/channel 异常关闭。
 //
-// 正常退出（ctx 取消后在截止时间内处理完已投递消息）返回 nil；
-// 非退出场景下的断线或 deliveries 关闭返回非 nil error。
+// 正常退出（ctx 取消后在统一 shutdownDeadline 内完成剩余已投递消息）返回 nil；
+// 非退出场景下的断线或 deliveries 非预期关闭返回非 nil error。
 func (c *Consumer) Run(ctx context.Context) error {
 	chClose := c.channel.NotifyClose(make(chan *amqp.Error, 1))
 	connClose := c.connection.NotifyClose(make(chan *amqp.Error, 1))
@@ -60,18 +136,43 @@ func (c *Consumer) Run(ctx context.Context) error {
 		return fmt.Errorf("set qos on queue %q: %w", c.queue, err)
 	}
 
-	// consumerTag 传空串，由 amqp091-go 生成唯一 tag；实际 tag 从 Delivery.ConsumerTag 获取。
-	deliveries, err := c.channel.Consume(c.queue, "", false, false, false, false, nil)
+	// consumerTag 使用固定非空常量，优雅停机时可直接 ch.Cancel(consumerTag, false)。
+	deliveries, err := c.channel.Consume(c.queue, consumerTag, false, false, false, false, nil)
 	if err != nil {
 		return fmt.Errorf("consume queue %q: %w", c.queue, err)
 	}
 
+	// pipelineCtx 仅在异常断线时取消，用于立刻中断在途 handler；
+	// 优雅停机不会取消它，而是由统一 shutdownDeadline 控制剩余处理时间。
+	pipelineCtx, cancelPipeline := context.WithCancel(context.Background())
+	defer cancelPipeline()
+
+	ackManager := ack.NewManager(c.channel, c.prefetch, c.logger)
+	shutdownState := &partition.ShutdownState{}
+
+	var executorWG sync.WaitGroup
+	executorWG.Add(len(c.partitions))
+	for _, p := range c.partitions {
+		executor := partition.NewExecutor(
+			p,
+			c.handler,
+			ackManager,
+			c.logger,
+			c.shutdownTimeout,
+			shutdownState,
+		)
+		go func(ex *partition.Executor) {
+			defer executorWG.Done()
+			ex.Run(pipelineCtx)
+		}(executor)
+	}
+
 	var (
-		consumerTag      string
 		shuttingDown     bool
-		shutdownTimer    *time.Timer
-		deadline         <-chan time.Time
 		shutdownDeadline time.Time
+		shutdownTimer    *time.Timer
+		deadlineC        <-chan time.Time
+		ctxDone          = ctx.Done()
 	)
 	defer func() {
 		if shutdownTimer != nil {
@@ -79,25 +180,32 @@ func (c *Consumer) Run(ctx context.Context) error {
 		}
 	}()
 
-	ctxDone := ctx.Done()
 	beginShutdown := func() {
+		if shuttingDown {
+			return
+		}
 		shuttingDown = true
 		ctxDone = nil
-		c.logger.Info("shutdown signal received, stopping consumer", "queue", c.queue)
-		if consumerTag != "" {
-			if err := c.channel.Cancel(consumerTag, false); err != nil {
-				c.logger.Error("failed to cancel consumer",
-					"queue", c.queue,
-					"consumer_tag", consumerTag,
-					"error", err,
-				)
-			}
-		}
 		shutdownDeadline = time.Now().Add(c.shutdownTimeout)
-		shutdownTimer = time.NewTimer(c.shutdownTimeout)
-		deadline = shutdownTimer.C
+		shutdownState.BeginShutdown(shutdownDeadline)
+
+		c.logger.Info("shutdown signal received, stopping consumer", "queue", c.queue)
+		if err := c.channel.Cancel(consumerTag, false); err != nil {
+			c.logger.Error("failed to cancel consumer",
+				"queue", c.queue,
+				"consumer_tag", consumerTag,
+				"error", err,
+			)
+		}
+
+		shutdownTimer = time.NewTimer(time.Until(shutdownDeadline))
+		deadlineC = shutdownTimer.C
 	}
 
+	var runErr error
+	graceful := false
+
+receiveLoop:
 	for {
 		// 优先响应退出信号，避免持续有消息时一直选中 deliveries。
 		if !shuttingDown {
@@ -108,42 +216,86 @@ func (c *Consumer) Run(ctx context.Context) error {
 			}
 		}
 
-		if shuttingDown && consumerTag == "" {
-			// 尚未收到任何 Delivery，库生成的 consumerTag 未知，无法显式 Cancel。
-			// 直接返回后由调用方关闭连接，任何未 ACK 消息会被 RabbitMQ 重新投递。
-			return nil
+		if shuttingDown && !time.Now().Before(shutdownDeadline) {
+			c.logger.Warn("shutdown timeout, unacked messages will be requeued", "queue", c.queue)
+			graceful = true
+			break receiveLoop
 		}
 
 		select {
 		case <-ctxDone:
 			beginShutdown()
-		case <-deadline:
+		case <-deadlineC:
 			c.logger.Warn("shutdown timeout, unacked messages will be requeued", "queue", c.queue)
-			return nil
+			graceful = true
+			break receiveLoop
 		case d, ok := <-deliveries:
 			if !ok {
 				if shuttingDown {
-					return nil
+					graceful = true
+					break receiveLoop
 				}
-				return c.unexpectedClose(chClose, connClose)
+				runErr = c.unexpectedClose(chClose, connClose)
+				break receiveLoop
 			}
-			if consumerTag == "" {
-				consumerTag = d.ConsumerTag
-			}
-			if shuttingDown && time.Now().After(shutdownDeadline) {
+			if shuttingDown && !time.Now().Before(shutdownDeadline) {
 				c.logger.Warn("shutdown timeout, unacked messages will be requeued", "queue", c.queue)
-				return nil
+				graceful = true
+				break receiveLoop
 			}
-			c.handleDelivery(ctx, d, shuttingDown, shutdownDeadline)
+			if err := c.dispatch(d, ackManager, shuttingDown, pipelineCtx); err != nil {
+				c.logger.Error("failed to dispatch message", "delivery_tag", d.DeliveryTag, "error", err)
+				runErr = err
+				break receiveLoop
+			}
 		case closeErr, ok := <-chClose:
-			return c.handleCloseEvent("channel", closeErr, ok)
+			runErr = c.handleCloseEvent("channel", closeErr, ok)
+			break receiveLoop
 		case closeErr, ok := <-connClose:
-			return c.handleCloseEvent("connection", closeErr, ok)
+			runErr = c.handleCloseEvent("connection", closeErr, ok)
+			break receiveLoop
 		}
 	}
+
+	if graceful {
+		c.closePartitions()
+		executorWG.Wait()
+
+		stopCtx, stopCancel := context.WithDeadline(context.Background(), shutdownDeadline)
+		if err := ackManager.Stop(stopCtx); err != nil {
+			c.logger.Warn("ack manager did not stop before shutdown deadline", "error", err)
+		}
+		stopCancel()
+
+		c.logShutdownStats()
+		return nil
+	}
+
+	if runErr == nil {
+		runErr = errors.New("consumer stopped unexpectedly")
+	}
+
+	// 异常断线：先取消在途 handler，再关闭分区 channel 让执行器丢弃缓冲中未处理的任务。
+	cancelPipeline()
+	c.closePartitions()
+	executorWG.Wait()
+
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), c.shutdownTimeout)
+	if err := ackManager.Stop(stopCtx); err != nil {
+		c.logger.Warn("ack manager stop failed", "error", err)
+	}
+	stopCancel()
+
+	return runErr
 }
 
-func (c *Consumer) handleDelivery(runCtx context.Context, d amqp.Delivery, shuttingDown bool, shutdownDeadline time.Time) {
+// dispatch 解析单条 Delivery 并写入对应分区；解析或路由失败时按失败策略 Nack。
+func (c *Consumer) dispatch(
+	d amqp.Delivery,
+	ackManager *ack.Manager,
+	shuttingDown bool,
+	pipelineCtx context.Context,
+) error {
 	receivedAt := time.Now()
 
 	msg, err := message.Decode(d.Body)
@@ -155,58 +307,54 @@ func (c *Consumer) handleDelivery(runCtx context.Context, d amqp.Delivery, shutt
 			"error", err,
 			"body", bodyPreview(d.Body),
 		)
-		c.nack(d, shuttingDown || runCtx.Err() != nil)
-		return
+		// 用户确认口径：正常期失败 Nack(requeue=false) 继续处理后续消息；停机 drain 期失败 Nack(requeue=true)。
+		ackManager.Nack(d.DeliveryTag, shuttingDown)
+		return nil
 	}
 
 	msg.MessageID = d.MessageId
 	msg.ReceivedAt = receivedAt
 
-	var (
-		msgCtx context.Context
-		cancel context.CancelFunc
-	)
-	if shuttingDown {
-		msgCtx, cancel = context.WithDeadline(context.WithoutCancel(runCtx), shutdownDeadline)
-	} else {
-		msgCtx, cancel = context.WithTimeout(context.WithoutCancel(runCtx), c.shutdownTimeout)
-	}
-	defer cancel()
-
-	if err := c.handler.Handle(msgCtx, msg); err != nil {
-		c.logger.Error("message handling failed",
+	partitionID, err := c.router.Route(msg)
+	if err != nil {
+		c.logger.Error("failed to route message",
 			"delivery_tag", d.DeliveryTag,
 			"message_id", msg.MessageID,
 			"business_id", msg.BusinessID,
 			"error", err,
 		)
-		c.nack(d, shuttingDown || runCtx.Err() != nil)
-		return
+		ackManager.Nack(d.DeliveryTag, shuttingDown)
+		return nil
 	}
 
-	if err := d.Ack(false); err != nil {
-		c.logger.Error("failed to ack message",
-			"delivery_tag", d.DeliveryTag,
-			"message_id", msg.MessageID,
-			"business_id", msg.BusinessID,
-			"error", err,
-		)
+	task := partition.Task{
+		DeliveryTag: d.DeliveryTag,
+		Message:     msg,
+		Redelivered: d.Redelivered,
 	}
-
-	c.logger.Info("message processed",
-		"delivery_tag", d.DeliveryTag,
-		"message_id", msg.MessageID,
-		"business_id", msg.BusinessID,
-		"duration_ms", time.Since(receivedAt).Milliseconds(),
-	)
+	if err := c.partitions[partitionID].Submit(pipelineCtx, task); err != nil {
+		return fmt.Errorf("submit message to partition %d: %w", partitionID, err)
+	}
+	return nil
 }
 
-func (c *Consumer) nack(d amqp.Delivery, requeue bool) {
-	if err := d.Nack(false, requeue); err != nil {
-		c.logger.Error("failed to nack message",
-			"delivery_tag", d.DeliveryTag,
-			"requeue", requeue,
-			"error", err,
+func (c *Consumer) closePartitions() {
+	for _, p := range c.partitions {
+		p.Close()
+	}
+}
+
+func (c *Consumer) logShutdownStats() {
+	for _, s := range c.Stats() {
+		if s.Length == 0 && s.Processed == 0 && s.Failed == 0 {
+			continue
+		}
+		c.logger.Info("partition shutdown stats",
+			"partition_id", s.ID,
+			"channel_length", s.Length,
+			"processed", s.Processed,
+			"failed", s.Failed,
+			"last_processing_duration_ms", s.LastProcessingDuration.Milliseconds(),
 		)
 	}
 }

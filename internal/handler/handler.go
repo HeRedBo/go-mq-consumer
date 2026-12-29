@@ -6,7 +6,6 @@ import (
 	"log/slog"
 
 	"github.com/HeRedBo/go-mq-consumer/internal/message"
-	"github.com/gookit/goutil/dump"
 )
 
 // Handler 是业务处理入口，操作成功后返回 nil，失败返回 error。
@@ -27,7 +26,6 @@ func NewLogHandler(logger *slog.Logger) *LogHandler {
 
 // Handle 输出一条 "message handled" 日志并返回 nil。
 func (h *LogHandler) Handle(_ context.Context, msg message.Message) error {
-	dump.P(string(msg.Payload))
 	h.logger.Info("message handled",
 		"business_id", msg.BusinessID,
 		"message_id", msg.MessageID,
