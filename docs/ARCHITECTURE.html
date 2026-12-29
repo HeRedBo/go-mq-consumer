@@ -1,0 +1,953 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Go MQ Consumer 架构图解 · DESIGN V1.1</title>
+<style>
+:root{
+  --sans:-apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  --mono:ui-monospace,Menlo,monospace;
+  --ink:#14181F; --muted:#5B6472;
+  --paper:#F5F3EE; --card:#FFFFFF; --line:#E4E0D6;
+  --blue:#2563EB; --blue-ink:#1D4ED8;
+  --purple:#7C3AED; --purple-ink:#6D28D9;
+  --green:#059669; --green-ink:#047857;
+  --red:#DC2626; --red-ink:#B91C1C;
+  --orange:#EA580C; --orange-ink:#C2410C;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  margin:0;color:var(--ink);font-family:var(--sans);font-size:15px;line-height:1.7;
+  background-color:var(--paper);
+  background-image:radial-gradient(rgba(20,24,31,.07) 1px,transparent 1px);
+  background-size:22px 22px;
+}
+.wrap{max-width:1200px;margin:0 auto;padding:28px 24px 64px;}
+
+/* ---------- hero ---------- */
+.hero{
+  position:relative;overflow:hidden;border-radius:20px;padding:40px 44px 30px;
+  background:#14181F;color:#F7F5F0;border:1px solid #2A2F3A;
+}
+.hero::before{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background-image:linear-gradient(rgba(255,255,255,.05) 1px,transparent 1px),
+                   linear-gradient(90deg,rgba(255,255,255,.05) 1px,transparent 1px);
+  background-size:36px 36px;
+}
+.hero > *{position:relative}
+.kicker{font-family:var(--mono);font-size:12px;letter-spacing:.16em;color:#FDBA74;}
+.hero h1{font-size:38px;line-height:1.25;letter-spacing:-.01em;margin:14px 0 12px;font-weight:800;}
+.hero h1 span{color:#93C5FD;}
+.position{max-width:900px;margin:0;color:#C9CFD9;font-size:16px;line-height:1.8;}
+.position b{color:#FFFFFF;}
+.toc{display:flex;flex-wrap:wrap;gap:8px;margin-top:24px;padding-top:20px;border-top:1px solid rgba(255,255,255,.12);}
+.toc a{
+  font-family:var(--mono);font-size:12px;color:#D5DAE3;text-decoration:none;
+  border:1px solid rgba(255,255,255,.18);border-radius:999px;padding:4px 12px;
+  transition:all .15s ease;
+}
+.toc a:hover{background:#2563EB;border-color:#2563EB;color:#fff;}
+
+/* ---------- legend ---------- */
+.legend{
+  display:flex;flex-wrap:wrap;align-items:center;gap:8px 26px;
+  background:var(--card);border:1px solid var(--line);border-radius:14px;
+  padding:12px 20px;margin-top:18px;font-size:13px;color:#3A414D;
+}
+.legend .lg-title{font-family:var(--mono);font-size:12px;letter-spacing:.1em;color:var(--muted);}
+.sw{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:7px;vertical-align:-1px;}
+
+/* ---------- metric cards ---------- */
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:16px;}
+.metric{
+  background:var(--card);border:1px solid var(--line);border-top:3px solid var(--accent,var(--blue));
+  border-radius:14px;padding:16px 18px 15px;
+}
+.m-k{font-family:var(--mono);font-size:12px;color:var(--accent,var(--blue));letter-spacing:.04em;}
+.m-v{font-size:16px;font-weight:800;line-height:1.45;margin:6px 0 6px;}
+.m-d{font-size:12.5px;color:var(--muted);line-height:1.65;}
+
+/* ---------- section cards ---------- */
+.card{
+  background:var(--card);border:1px solid var(--line);border-radius:18px;
+  padding:26px 28px 24px;margin-top:22px;scroll-margin-top:16px;
+  box-shadow:0 1px 0 rgba(20,24,31,.03),0 12px 30px -20px rgba(20,24,31,.25);
+}
+.sec-head{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 14px;margin-bottom:8px;}
+.idx{
+  font-family:var(--mono);font-size:12px;letter-spacing:.12em;color:var(--orange-ink);
+  background:#FFF7ED;border:1px solid #FED7AA;border-radius:6px;padding:1px 8px;
+}
+h2{font-size:21px;margin:0;letter-spacing:-.01em;font-weight:800;}
+.sub{margin:0;color:var(--muted);font-size:14px;width:100%;}
+.cap{font-size:13px;color:var(--muted);line-height:1.7;margin:12px 2px 0;}
+.cap b{color:#3A414D;}
+.notes{margin:10px 2px 0;padding-left:20px;font-size:13.5px;color:#3A414D;line-height:1.75;}
+.notes li{margin:5px 0;}
+.notes code,.cap code{font-family:var(--mono);font-size:12.5px;background:#F3F1EC;border-radius:4px;padding:1px 5px;}
+
+/* ---------- figure svg ---------- */
+.fig svg{display:block;width:100%;height:auto;}
+.fig text{font-family:var(--sans);fill:var(--ink);}
+.fig .mono{font-family:var(--mono);}
+.fig .t{font-size:12.5px;}
+.fig .t-sm{font-size:12px;fill:var(--muted);}
+.fig .t-title{font-size:15px;font-weight:700;}
+.fig .t-b{font-weight:700;}
+.fig .f12{font-size:12px;}
+.fig .f13{font-size:13.5px;}
+.fig .f14{font-size:14px;}
+.fig .mid{text-anchor:middle;}
+.fig .end{text-anchor:end;}
+.fig .c-blue{fill:#1D4ED8;}
+.fig .c-purple{fill:#6D28D9;}
+.fig .c-green{fill:#047857;}
+.fig .c-red{fill:#B91C1C;}
+.fig .c-orange{fill:#C2410C;}
+.fig .c-white{fill:#FFFFFF;}
+
+/* svg box styles */
+.bx-blue{fill:#F3F8FF;stroke:#2563EB;stroke-width:1.5;}
+.bx-purple{fill:#F7F4FF;stroke:#7C3AED;stroke-width:1.5;}
+.bx-green{fill:#F0FDF7;stroke:#059669;stroke-width:1.5;}
+.bx-red{fill:#FEF3F3;stroke:#DC2626;stroke-width:1.5;}
+.bx-orange{fill:#FFF8F1;stroke:#EA580C;stroke-width:1.5;}
+.bx-gray{fill:#F8FAFC;stroke:#94A3B8;stroke-width:1.5;}
+.bx-w-red{fill:#FFFFFF;stroke:#F87171;stroke-width:1.3;}
+.bx-w-green{fill:#FFFFFF;stroke:#34D399;stroke-width:1.3;}
+.tint-blue{fill:#F3F8FF;stroke:#BFDBFE;stroke-width:1.2;}
+.tint-purple{fill:#F7F4FF;stroke:#DDD6FE;stroke-width:1.2;}
+.tint-green{fill:#F0FDF7;stroke:#A7F3D0;stroke-width:1.2;}
+.tint-red{fill:#FEF5F5;stroke:#FECACA;stroke-width:1.2;}
+.tint-orange{fill:#FFF8F1;stroke:#FED7AA;stroke-width:1.2;}
+.tint-gray{fill:#F8FAFC;stroke:#E2E8F0;stroke-width:1.2;}
+.dash{stroke-dasharray:6 5;}
+
+/* svg connectors */
+.ln-blue{fill:none;stroke:#2563EB;stroke-width:1.8;}
+.ln-purple{fill:none;stroke:#7C3AED;stroke-width:1.8;stroke-dasharray:7 5;}
+.ln-purple-s{fill:none;stroke:#7C3AED;stroke-width:1.8;}
+.ln-red{fill:none;stroke:#DC2626;stroke-width:1.8;}
+.ln-green{fill:none;stroke:#059669;stroke-width:1.8;}
+.ln-orange{fill:none;stroke:#EA580C;stroke-width:1.8;}
+.ln-gray{fill:none;stroke:#94A3B8;stroke-width:1.8;}
+.ln-thin{stroke-width:1.4;}
+
+/* ---------- fig 3 mini cards ---------- */
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:10px;}
+.mini{border:1px solid var(--line);border-radius:14px;padding:16px 14px 14px;background:#FDFDFC;}
+.mini h3{display:flex;align-items:center;gap:8px;font-size:15px;margin:0 0 8px;filter:none;}
+.mini h3 .dot{width:9px;height:9px;border-radius:50%;flex:none;}
+.mini .note{font-size:12.5px;color:var(--muted);line-height:1.7;margin:10px 2px 0;}
+.mini .note b{color:#3A414D;}
+
+/* ---------- checklist ---------- */
+.checks{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-top:14px;}
+.check{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:10px;padding:10px 14px;background:#FBFBF9;font-size:13.5px;}
+.check .n{font-family:var(--mono);font-size:12px;color:var(--green-ink);background:#ECFDF5;border:1px solid #A7F3D0;border-radius:5px;padding:1px 6px;flex:none;margin-top:2px;}
+.check code{font-family:var(--mono);font-size:13px;font-weight:700;background:#F3F1EC;border-radius:4px;padding:1px 5px;}
+
+/* ---------- footer ---------- */
+footer{margin-top:28px;text-align:center;font-size:12.5px;color:var(--muted);font-family:var(--mono);letter-spacing:.02em;}
+
+@media (max-width:960px){
+  .metrics{grid-template-columns:repeat(2,1fr);}
+  .grid3{grid-template-columns:1fr;}
+  .checks{grid-template-columns:1fr;}
+  .hero{padding:30px 24px 24px;}
+  .hero h1{font-size:28px;}
+  .card{padding:20px 16px;}
+}
+</style>
+</head>
+<body>
+<div class="wrap" id="top">
+
+  <!-- ============ HERO ============ -->
+  <header class="hero">
+    <div class="kicker">GO MQ CONSUMER · ARCHITECTURE MAP · V1.1</div>
+    <h1>单队列消息，怎么做到<br><span>顺序不乱、并发可控</span></h1>
+    <p class="position"><b>一句话定位：</b>PHP 生产者不动，Go 消费端承接单队列消息；同一 business_id 严格按序，不同 business_id 并发；并发上限由 MySQL 承载能力决定并动态调节。</p>
+    <nav class="toc" aria-label="章节导航">
+      <a href="#fig1">图 1 整体架构</a>
+      <a href="#fig2">图 2 消息旅程</a>
+      <a href="#fig3">图 3 三个机制</a>
+      <a href="#fig4">图 4 断线重连</a>
+      <a href="#fig5">图 5 失败处理</a>
+      <a href="#fig6">图 6 切流与退出</a>
+      <a href="#fig7">图 7 路线图</a>
+    </nav>
+  </header>
+
+  <!-- ============ LEGEND ============ -->
+  <section class="legend" aria-label="颜色图例">
+    <span class="lg-title">颜色图例</span>
+    <span><i class="sw" style="background:#2563EB"></i>蓝 = 数据流 / 正常路径</span>
+    <span><i class="sw" style="background:#7C3AED"></i>紫 = 调度控制回路</span>
+    <span><i class="sw" style="background:#059669"></i>绿 = 正确做法 / 成功</span>
+    <span><i class="sw" style="background:#DC2626"></i>红 = 错误做法 / 失败</span>
+    <span><i class="sw" style="background:#EA580C"></i>橙 = 限流器 / 预算</span>
+  </section>
+
+  <!-- ============ METRICS ============ -->
+  <section class="metrics" aria-label="核心数字">
+    <div class="metric" style="--accent:#2563EB">
+      <div class="m-k">01 · prefetch</div>
+      <div class="m-v">唯一在途预算</div>
+      <div class="m-d">prefetch 是告诉 RabbitMQ「最多先发多少条未确认消息（已投递但还没收到 ACK 的消息）」。内存上限 = prefetch × 单条大小；崩溃重投量 = prefetch；分区 channel 容量也 = prefetch。</div>
+    </div>
+    <div class="metric" style="--accent:#EA580C">
+      <div class="m-k">02 · 并发名额 N</div>
+      <div class="m-v">全局 DB Limiter 令牌数</div>
+      <div class="m-d">令牌桶就是指「同时能跑多少条事务」的闸门，令牌数 = 并发名额，可动态调大调小。Min 2 / 初始 10 / Max 30 只是待压测示例。</div>
+    </div>
+    <div class="metric" style="--accent:#7C3AED">
+      <div class="m-k">03 · 吞吐天花板</div>
+      <div class="m-v">≈ 并发 × (1 ÷ 单条事务耗时)</div>
+      <div class="m-d">加并发只在 MySQL 未饱和时有效；一旦饱和，加并发只会让延迟更大、死锁更多。</div>
+    </div>
+    <div class="metric" style="--accent:#059669">
+      <div class="m-k">04 · 并发物理上限</div>
+      <div class="m-v">min(分区数 64 示例, 活跃 business_id 数, 限流上限)</div>
+      <div class="m-d">分区是按 business_id 的 hash 分出的固定桶，同一个桶串行处理。单个热点 key 的上限 = 1 ÷ 单条事务耗时，加并发无效。</div>
+    </div>
+  </section>
+
+  <!-- ============ FIG 1 ============ -->
+  <section class="card" id="fig1">
+    <div class="sec-head">
+      <span class="idx">FIG 01</span>
+      <h2>整体架构总览</h2>
+      <p class="sub">一条蓝色数据流（接收 → 分区 → 限流 → 事务 → ACK）+ 一个紫色控制回路（指标 → 调度器 → 改并发名额）。</p>
+    </div>
+    <div class="fig">
+      <svg viewBox="0 0 1160 900" width="100%" role="img" aria-label="整体架构总览图">
+        <defs>
+          <marker id="m1b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#2563EB"/></marker>
+          <marker id="m1p" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#7C3AED"/></marker>
+        </defs>
+
+        <!-- RabbitMQ -->
+        <rect x="40" y="36" width="290" height="96" rx="12" class="bx-blue"/>
+        <text x="185" y="64" class="t-title c-blue mid">RabbitMQ 业务队列</text>
+        <text x="185" y="86" class="t-sm mid">PHP 生产者发布 · 单一业务 Queue</text>
+        <text x="185" y="108" class="t-sm mid">prefetch = 最多先发多少条未确认消息</text>
+        <path d="M185,132 V160" class="ln-blue" marker-end="url(#m1b)"/>
+
+        <!-- 接收循环 -->
+        <rect x="40" y="164" width="470" height="132" rx="12" class="bx-blue"/>
+        <text x="60" y="190" class="t-title c-blue">接收循环（单 goroutine）</text>
+        <text x="60" y="214" class="t">① 读 Delivery（手动 ACK）　② 解析 JSON 取 business_id</text>
+        <text x="60" y="238" class="t">③ 稳定 Hash 路由：hash(business_id) % 64</text>
+        <rect x="60" y="252" width="430" height="30" rx="8" fill="#FFF8F1" stroke="#EA580C" stroke-width="1.2" stroke-dasharray="5 4"/>
+        <text x="275" y="272" class="t c-orange mid t-b">此处不 ACK：消息进入通道后仍未确认</text>
+
+        <!-- 路由分发 -->
+        <path d="M275,296 V316" class="ln-blue"/>
+        <path d="M164,316 H620" class="ln-blue"/>
+        <path d="M164,316 V372" class="ln-blue" marker-end="url(#m1b)"/>
+        <path d="M392,316 V372" class="ln-blue" marker-end="url(#m1b)"/>
+        <path d="M620,316 V372" class="ln-blue" marker-end="url(#m1b)"/>
+        <text x="286" y="309" class="t-sm">写入对应分区 channel（不阻塞）</text>
+
+        <!-- 分区组 -->
+        <rect x="40" y="336" width="700" height="224" rx="14" class="tint-blue dash"/>
+
+        <rect x="56" y="374" width="216" height="104" rx="10" class="bx-blue"/>
+        <text x="164" y="398" class="f13 t-b c-blue mid">分区 0</text>
+        <text x="164" y="420" class="t mid">有界 channel</text>
+        <text x="164" y="440" class="f12 mono mid">容量 = prefetch</text>
+        <text x="164" y="461" class="f12 mid">FIFO 执行器 goroutine</text>
+
+        <rect x="284" y="374" width="216" height="104" rx="10" class="bx-blue"/>
+        <text x="392" y="398" class="f13 t-b c-blue mid">分区 1</text>
+        <text x="392" y="420" class="t mid">有界 channel</text>
+        <text x="392" y="440" class="f12 mono mid">容量 = prefetch</text>
+        <text x="392" y="461" class="f12 mid">FIFO 执行器 goroutine</text>
+
+        <rect x="512" y="374" width="216" height="104" rx="10" class="bx-blue"/>
+        <text x="620" y="398" class="f13 t-b c-blue mid">分区 63</text>
+        <text x="620" y="420" class="t mid">有界 channel</text>
+        <text x="620" y="440" class="f12 mono mid">容量 = prefetch</text>
+        <text x="620" y="461" class="f12 mid">FIFO 执行器 goroutine</text>
+
+        <text x="56" y="504" class="t">同一分区 FIFO 串行 · 不同分区并行</text>
+        <text x="56" y="526" class="t">未 ACK 总数 ≤ prefetch ⇒ channel 永不满，接收循环永不阻塞</text>
+        <text x="56" y="548" class="t-sm t-b">分区组：共 64 个分区（图中画 3 个代表），逻辑分区数 ≠ goroutine 数</text>
+
+        <path d="M410,560 V582" class="ln-blue" marker-end="url(#m1b)"/>
+
+        <!-- DB Limiter -->
+        <rect x="170" y="584" width="480" height="106" rx="12" class="bx-orange"/>
+        <text x="190" y="611" class="t-title c-orange">全局 DB Limiter（全系统唯一 · 令牌桶）</text>
+        <text x="190" y="636" class="t">并发名额 N（令牌数）：Min 2 / 初始 10 / Max 30 为待压测示例</text>
+        <text x="190" y="657" class="t">同一时刻最多 N 条事务在跑；改大立即生效</text>
+        <text x="190" y="678" class="t">改小：从空闲令牌收回，等在途事务结束，不打断正在跑的事务</text>
+
+        <path d="M410,690 V722" class="ln-blue" marker-end="url(#m1b)"/>
+
+        <!-- Handler -->
+        <rect x="40" y="724" width="580" height="126" rx="12" class="bx-blue"/>
+        <text x="60" y="752" class="t-title c-blue">Handler → MySQL 事务</text>
+        <text x="60" y="776" class="t">Handle(ctx, msg) · context 超时 5s · 每条消息一个事务</text>
+        <text x="60" y="799" class="t">BEGIN → 插入幂等记录 consumer_inbox → SQL 1..N → COMMIT</text>
+        <text x="60" y="823" class="t c-green t-b">Commit 成功 = 唯一允许 ACK 的时机</text>
+
+        <path d="M620,787 H776" class="ln-blue" marker-end="url(#m1b)"/>
+        <text x="698" y="778" class="t-sm c-green mid t-b">处理成功</text>
+
+        <!-- ACK Manager -->
+        <rect x="780" y="724" width="320" height="126" rx="12" class="bx-blue"/>
+        <text x="800" y="752" class="t-title c-blue">ACK Manager</text>
+        <text x="800" y="776" class="t">单 goroutine 串行写 ACK</text>
+        <text x="800" y="799" class="t">AMQP Channel 非并发安全</text>
+        <text x="800" y="821" class="t-sm">Delivery Tag 只在所属 Channel 内有效</text>
+
+        <!-- ACK 回到 RabbitMQ -->
+        <path d="M1100,787 H1144 V18 H185 V32" class="ln-blue" marker-end="url(#m1b)"/>
+        <text x="400" y="48" class="t c-green t-b">Commit 成功后才 ACK → 消息才从队列消失</text>
+
+        <!-- 控制回路：指标 -->
+        <rect x="780" y="36" width="320" height="124" rx="12" class="bx-purple"/>
+        <text x="800" y="62" class="t-title c-purple">本地指标 + QueueInspect</text>
+        <text x="800" y="86" class="t-sm mono">db_limiter_waiters · 事务 P95</text>
+        <text x="800" y="106" class="t-sm">锁等待 / 死锁计数</text>
+        <text x="800" y="126" class="t-sm">QueueInspect：每 5–10s 查 queue_ready</text>
+        <text x="800" y="146" class="t-sm">（独立控制 channel，不复用消费 channel）</text>
+
+        <path d="M940,160 V184" class="ln-purple" marker-end="url(#m1p)"/>
+        <text x="952" y="177" class="t-sm c-purple">每 10s 评估</text>
+
+        <!-- Scheduler -->
+        <rect x="780" y="186" width="320" height="118" rx="12" class="bx-purple"/>
+        <text x="800" y="213" class="t-title c-purple">调度器 Scheduler（AIMD）</text>
+        <text x="800" y="238" class="t">没撞墙慢慢加（+2），撞墙快退（-1）</text>
+        <text x="800" y="260" class="t">输出目标并发 → DBLimiter.SetLimit</text>
+        <text x="800" y="283" class="t-b c-purple">不碰消息，不碰 SQL，只改并发名额</text>
+
+        <path d="M780,245 H760 V638 H654" class="ln-purple" marker-end="url(#m1p)"/>
+        <text x="705" y="629" class="t-sm c-purple mid">SetLimit</text>
+
+        <!-- 旁注 -->
+        <rect x="780" y="330" width="320" height="118" rx="12" class="tint-purple"/>
+        <text x="800" y="357" class="t-b c-purple f13">Scheduler 的边界</text>
+        <text x="800" y="382" class="t-sm">只读指标，只写一个东西：</text>
+        <text x="800" y="404" class="t-sm">DB Limiter 的并发名额 N</text>
+        <text x="800" y="426" class="t-sm">不处理消息 · 不执行 SQL · 不改分区映射</text>
+
+        <rect x="780" y="470" width="320" height="126" rx="12" class="tint-gray"/>
+        <text x="800" y="497" class="t-b f13">三条硬约束</text>
+        <text x="800" y="522" class="t c-green">① Commit 成功后才 ACK</text>
+        <text x="800" y="546" class="t c-blue">② 消息在 channel 中仍未 ACK</text>
+        <text x="800" y="570" class="t c-purple f12">③ AMQP Channel 只能单 goroutine 写</text>
+      </svg>
+    </div>
+    <p class="cap"><b>读图顺序：</b>RabbitMQ → 单 goroutine 接收循环 → 3 个代表分区（共 64 个）→ 全局 DB Limiter → Handler / MySQL 事务 → ACK Manager → 回到 RabbitMQ。紫色虚线只做一件事：把指标变成 <code>SetLimit</code> 传给限流器。<br><b>术语：</b>QueueInspect = AMQP 自带的被动查询，问队列还剩多少条待消费消息；Delivery Tag = RabbitMQ 给这条投递消息的编号，只能在它所属的 channel 上 ACK。</p>
+  </section>
+  <!-- ============ FIG 2 ============ -->
+  <section class="card" id="fig2">
+    <div class="sec-head">
+      <span class="idx">FIG 02</span>
+      <h2>一条消息的完整旅程</h2>
+      <p class="sub">从 RabbitMQ 投递到消息从队列消失，编号 ① – ⑨；第 ⑦ 步失败会走红色分支进入失败处理。</p>
+    </div>
+    <div class="fig">
+      <svg viewBox="0 0 1160 730" width="100%" role="img" aria-label="一条消息的完整旅程流程图">
+        <defs>
+          <marker id="m2b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#2563EB"/></marker>
+          <marker id="m2r" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#DC2626"/></marker>
+        </defs>
+
+        <!-- Row 1 -->
+        <rect x="30" y="40" width="340" height="110" rx="12" class="bx-blue"/>
+        <text x="50" y="72" class="t-title c-blue">① 接收 Delivery（未 ACK）</text>
+        <text x="50" y="96" class="t">手动 ACK 模式，prefetch 控制未确认上限</text>
+        <text x="50" y="118" class="t">已投递给消费者但还在队列里，未确认</text>
+        <path d="M370,95 H406" class="ln-blue" marker-end="url(#m2b)"/>
+
+        <rect x="410" y="40" width="340" height="110" rx="12" class="bx-blue"/>
+        <text x="430" y="72" class="t-title c-blue">② 解析 JSON 取 business_id</text>
+        <text x="430" y="96" class="t">解析 JSON，取出路由键 business_id</text>
+        <text x="430" y="118" class="t">JSON 解析失败不让进程崩溃</text>
+        <path d="M750,95 H786" class="ln-blue" marker-end="url(#m2b)"/>
+
+        <rect x="790" y="40" width="340" height="110" rx="12" class="bx-blue"/>
+        <text x="810" y="72" class="t-title c-blue">③ hash(business_id) % 64</text>
+        <text x="810" y="96" class="t">稳定 Hash：同一 key 永远落同一分区</text>
+        <text x="810" y="118" class="t">分区号 0–63，共 64 个逻辑分区</text>
+
+        <path d="M960,150 V186" class="ln-blue" marker-end="url(#m2b)"/>
+        <text x="948" y="176" class="t-sm c-orange t-b end">铁律②：消息在 channel 中仍未 ACK</text>
+
+        <!-- Row 2 -->
+        <rect x="790" y="190" width="340" height="110" rx="12" class="bx-blue"/>
+        <text x="810" y="222" class="t-title c-blue">④ 写入分区 channel</text>
+        <text x="810" y="246" class="t">容量 = prefetch，写入不阻塞</text>
+        <text x="810" y="268" class="t">未 ACK 总数 ≤ prefetch ⇒ channel 永不满</text>
+        <path d="M786,245 H754" class="ln-blue" marker-end="url(#m2b)"/>
+
+        <rect x="410" y="190" width="340" height="110" rx="12" class="bx-blue"/>
+        <text x="430" y="222" class="t-title c-blue">⑤ 分区执行器 FIFO 取出</text>
+        <text x="430" y="246" class="t">同一分区串行：一次只跑一条</text>
+        <text x="430" y="268" class="t">不同分区互不等待，可以并行</text>
+        <path d="M406,245 H374" class="ln-blue" marker-end="url(#m2b)"/>
+
+        <rect x="30" y="190" width="340" height="110" rx="12" class="bx-blue"/>
+        <text x="50" y="222" class="t-title c-blue">⑥ 申请 DB 许可（可能排队）</text>
+        <text x="50" y="246" class="t">全局令牌桶 Acquire 拿许可</text>
+        <text x="50" y="268" class="t">排队时还没开事务，不占 MySQL</text>
+
+        <path d="M200,300 V346" class="ln-blue" marker-end="url(#m2b)"/>
+
+        <!-- Step 7 -->
+        <rect x="30" y="350" width="760" height="190" rx="14" class="bx-blue"/>
+        <text x="50" y="382" class="t-title c-blue">⑦ 事务（context 超时 5s · 每条消息一个事务）</text>
+
+        <rect x="50" y="402" width="100" height="40" rx="8" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
+        <text x="100" y="427" class="t f12 mono mid t-b">BEGIN</text>
+        <path d="M150,422 H182" class="ln-blue" marker-end="url(#m2b)"/>
+
+        <rect x="186" y="402" width="240" height="40" rx="8" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
+        <text x="306" y="427" class="t mid">插入幂等记录 consumer_inbox</text>
+        <path d="M426,422 H458" class="ln-blue" marker-end="url(#m2b)"/>
+
+        <rect x="462" y="402" width="160" height="40" rx="8" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
+        <text x="542" y="427" class="t mid">业务 SQL 1..N</text>
+        <path d="M622,422 H654" class="ln-blue" marker-end="url(#m2b)"/>
+
+        <rect x="658" y="402" width="110" height="40" rx="8" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.4"/>
+        <text x="713" y="427" class="t f12 mono mid t-b">COMMIT</text>
+
+        <text x="50" y="476" class="t">consumer_inbox：消费记录表，message_id 唯一约束，重复投递只处理一次</text>
+        <text x="50" y="500" class="t">所有 SQL 共用同一个 tx；中途失败整个事务回滚，此时不 ACK</text>
+        <text x="50" y="526" class="t-sm c-orange">死锁 / 锁等待超时 / 连接断 / context 超时 → 走右侧失败分支</text>
+
+        <path d="M790,460 H826" class="ln-red" marker-end="url(#m2r)"/>
+        <text x="808" y="450" class="f12 c-red mid t-b">失败</text>
+
+        <!-- Failure branch -->
+        <rect x="830" y="390" width="300" height="140" rx="12" class="bx-red dash"/>
+        <text x="850" y="420" class="t-title c-red f14">失败处理（见图 5）</text>
+        <text x="850" y="446" class="t">瞬时错误 → 退避重试 2–3 次</text>
+        <text x="850" y="468" class="t">仍失败 / 非瞬时错误 →</text>
+        <text x="850" y="490" class="t">写入 DLQ + ACK 原消息</text>
+
+        <!-- Row 4 -->
+        <path d="M120,540 V604" class="ln-blue" marker-end="url(#m2b)"/>
+        <text x="136" y="576" class="t c-green t-b">铁律①：Commit 成功才 ACK</text>
+
+        <rect x="30" y="608" width="300" height="92" rx="12" class="bx-blue"/>
+        <text x="50" y="638" class="t-title c-blue f14">⑧ 释放 DB 许可</text>
+        <text x="50" y="662" class="t">事务结束立刻归还令牌</text>
+        <text x="50" y="684" class="t">回滚 / 超时也不泄漏许可</text>
+        <path d="M330,654 H376" class="ln-blue" marker-end="url(#m2b)"/>
+
+        <rect x="380" y="608" width="340" height="92" rx="12" class="bx-blue"/>
+        <text x="400" y="638" class="t-title c-blue f14">⑨ ACK（单 writer 串行写回）</text>
+        <text x="400" y="662" class="t">AckManager 单 goroutine 写回</text>
+        <text x="400" y="684" class="t">Commit 成功后消息才从队列消失</text>
+        <path d="M720,654 H766" class="ln-blue" marker-end="url(#m2b)"/>
+
+        <rect x="770" y="608" width="360" height="92" rx="12" class="bx-green"/>
+        <text x="790" y="638" class="t-title c-green f14">消息从队列消失</text>
+        <text x="790" y="662" class="t">未确认计数 -1，prefetch 额度释放</text>
+        <text x="790" y="684" class="t">同分区下一条立刻被取出执行</text>
+      </svg>
+    </div>
+    <p class="cap"><b>两条铁律：</b>① Commit 成功才 ACK；② 消息在 channel 中仍未 ACK。蓝色是正常路径，红色是失败分支（瞬时错误重试、重试耗尽或非瞬时错误进 DLQ，见 <a href="#fig5">图 5</a>）。</p>
+  </section>
+
+  <!-- ============ FIG 3 ============ -->
+  <section class="card" id="fig3">
+    <div class="sec-head">
+      <span class="idx">FIG 03</span>
+      <h2>三个核心机制</h2>
+      <p class="sub">分区保序、prefetch 一个旋钮管所有、动态并发 AIMD —— 三张并立小卡。</p>
+    </div>
+    <div class="grid3">
+
+      <!-- Card A -->
+      <div class="mini">
+        <h3><span class="dot" style="background:#2563EB"></span>A · 分区保序</h3>
+        <div class="fig">
+          <svg viewBox="0 0 360 440" width="100%" role="img" aria-label="分区保序示意图">
+            <defs>
+              <marker id="m3a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#2563EB"/></marker>
+            </defs>
+            <text x="10" y="22" class="t-sm c-blue t-b">business A</text>
+            <text x="200" y="22" class="t-sm c-blue t-b">business B</text>
+
+            <rect x="10" y="32" width="46" height="30" rx="8" class="bx-blue"/>
+            <text x="33" y="52" class="f12 mid t-b c-blue">A1</text>
+            <rect x="62" y="32" width="46" height="30" rx="8" class="bx-blue"/>
+            <text x="85" y="52" class="f12 mid t-b c-blue">A2</text>
+            <rect x="114" y="32" width="46" height="30" rx="8" class="bx-blue"/>
+            <text x="137" y="52" class="f12 mid t-b c-blue">A3</text>
+            <rect x="200" y="32" width="46" height="30" rx="8" class="bx-blue"/>
+            <text x="223" y="52" class="f12 mid t-b c-blue">B1</text>
+            <rect x="252" y="32" width="46" height="30" rx="8" class="bx-blue"/>
+            <text x="275" y="52" class="f12 mid t-b c-blue">B2</text>
+
+            <path d="M33,62 V84 M85,62 V84 M137,62 V84 M223,62 V84 M275,62 V84" class="ln-blue ln-thin"/>
+
+            <rect x="10" y="84" width="340" height="36" rx="8" class="bx-blue"/>
+            <text x="180" y="107" class="t mono c-blue t-b mid">hash(business_id) % 64</text>
+
+            <path d="M180,120 V134 H90 V146" class="ln-blue" marker-end="url(#m3a)"/>
+            <path d="M180,134 H270 V146" class="ln-blue" marker-end="url(#m3a)"/>
+
+            <!-- Lane i -->
+            <rect x="10" y="148" width="160" height="204" rx="10" class="tint-blue"/>
+            <text x="90" y="172" class="f13 t-b c-blue mid">分区 i</text>
+            <rect x="45" y="186" width="90" height="28" rx="7" class="bx-blue"/>
+            <text x="90" y="204" class="f12 mid t-b">A1</text>
+            <path d="M90,214 V226" class="ln-blue" marker-end="url(#m3a)"/>
+            <rect x="45" y="228" width="90" height="28" rx="7" class="bx-blue"/>
+            <text x="90" y="246" class="f12 mid t-b">A2</text>
+            <path d="M90,256 V268" class="ln-blue" marker-end="url(#m3a)"/>
+            <rect x="45" y="270" width="90" height="28" rx="7" class="bx-blue"/>
+            <text x="90" y="288" class="f12 mid t-b">A3</text>
+            <text x="90" y="322" class="t-sm c-blue mid t-b">FIFO 串行</text>
+            <text x="90" y="342" class="t-sm mid">A1 完成才跑 A2</text>
+
+            <!-- Lane j -->
+            <rect x="190" y="148" width="160" height="204" rx="10" class="tint-blue"/>
+            <text x="270" y="172" class="f13 t-b c-blue mid">分区 j</text>
+            <rect x="225" y="186" width="90" height="28" rx="7" class="bx-blue"/>
+            <text x="270" y="204" class="f12 mid t-b">B1</text>
+            <path d="M270,214 V226" class="ln-blue" marker-end="url(#m3a)"/>
+            <rect x="225" y="228" width="90" height="28" rx="7" class="bx-blue"/>
+            <text x="270" y="246" class="f12 mid t-b">B2</text>
+            <text x="270" y="322" class="t-sm c-blue mid t-b">与分区 i 并行</text>
+            <text x="270" y="342" class="t-sm mid">B1 → B2</text>
+
+            <rect x="10" y="366" width="340" height="60" rx="10" class="tint-orange"/>
+            <text x="180" y="390" class="t mid">不同 business_id 落不同分区 → 并行</text>
+            <text x="180" y="412" class="t mid">同分区严格串行，顺序不交叉</text>
+          </svg>
+        </div>
+        <p class="note"><b>旁注：</b>单个热点 business_id 的吞吐上限 = 1 ÷ 单条事务耗时，加并发无效（只能业务层拆 key 或优化 SQL）。</p>
+      </div>
+
+      <!-- Card B -->
+      <div class="mini">
+        <h3><span class="dot" style="background:#EA580C"></span>B · prefetch 一个旋钮管所有</h3>
+        <div class="fig">
+          <svg viewBox="0 0 360 440" width="100%" role="img" aria-label="prefetch 一个旋钮管所有示意图">
+            <defs>
+              <marker id="m3b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#EA580C"/></marker>
+            </defs>
+            <text x="180" y="22" class="t-sm mid">唯一在途预算 · 一个旋钮管所有</text>
+
+            <path d="M180,26 L180,35 M141,43 L148,50 M219,43 L212,50" stroke="#EA580C" stroke-width="1.6"/>
+            <circle cx="180" cy="82" r="46" fill="#FFF8F1" stroke="#EA580C" stroke-width="2.5"/>
+            <circle cx="180" cy="82" r="35" fill="#FFFFFF" stroke="#FDBA74" stroke-width="1.5"/>
+            <text x="180" y="80" class="f13 t-b c-orange mid mono">prefetch</text>
+            <text x="180" y="98" class="t-sm mid">旋钮</text>
+
+            <path d="M180,128 V150" class="ln-orange"/>
+            <path d="M180,150 H22 V335" class="ln-orange"/>
+            <path d="M22,192 H38" class="ln-orange" marker-end="url(#m3b)"/>
+            <path d="M22,264 H38" class="ln-orange" marker-end="url(#m3b)"/>
+            <path d="M22,336 H38" class="ln-orange" marker-end="url(#m3b)"/>
+
+            <rect x="42" y="162" width="306" height="60" rx="10" class="bx-orange"/>
+            <text x="58" y="186" class="f13 t-b c-orange">① 内存上限</text>
+            <text x="58" y="208" class="t">= prefetch × 单条消息大小</text>
+
+            <rect x="42" y="234" width="306" height="60" rx="10" class="bx-orange"/>
+            <text x="58" y="258" class="f13 t-b c-orange">② RabbitMQ 背压 = 崩溃重投量</text>
+            <text x="58" y="280" class="t">断线或崩溃后重投量 = prefetch</text>
+
+            <rect x="42" y="306" width="306" height="60" rx="10" class="bx-orange"/>
+            <text x="58" y="330" class="f13 t-b c-orange">③ 分区 channel 容量</text>
+            <text x="58" y="352" class="t">= prefetch（必须 ≥ 并发上限）</text>
+
+            <rect x="14" y="378" width="334" height="46" rx="10" class="tint-green"/>
+            <text x="181" y="406" class="t c-green t-b mid f12">未 ACK ≤ prefetch ⇒ channel 永不满 ⇒ 接收不阻塞</text>
+          </svg>
+        </div>
+        <p class="note"><b>建议值：</b>prefetch = 最大并发 × 3~5，且必须 ≥ 并发上限。如果 channel 容量小于 prefetch，一个热点分区填满就会卡住唯一的接收循环，所有分区一起被堵。</p>
+      </div>
+
+      <!-- Card C -->
+      <div class="mini">
+        <h3><span class="dot" style="background:#7C3AED"></span>C · 动态并发 AIMD</h3>
+        <div class="fig">
+          <svg viewBox="0 0 360 404" width="100%" role="img" aria-label="动态并发 AIMD 控制回路示意图">
+            <defs>
+              <marker id="m3c" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#7C3AED"/></marker>
+            </defs>
+            <rect x="14" y="18" width="316" height="40" rx="10" class="bx-purple"/>
+            <text x="172" y="43" class="f13 t-b c-purple mid">每 10s 评估一次（控制回路）</text>
+
+            <path d="M172,58 V66 H90 V74" class="ln-purple-s" marker-end="url(#m3c)"/>
+            <path d="M172,66 H254 V74" class="ln-purple-s" marker-end="url(#m3c)"/>
+
+            <rect x="12" y="78" width="156" height="74" rx="10" class="bx-green"/>
+            <text x="90" y="100" class="t-b c-green mid f12">队列积压 且</text>
+            <text x="90" y="122" class="t mid f12">DB 未饱和</text>
+            <text x="90" y="142" class="t-sm mid">P95 低 · 等待少</text>
+
+            <rect x="176" y="78" width="156" height="74" rx="10" class="bx-red"/>
+            <text x="254" y="100" class="t-b c-red mid f12">DB P95 超阈值 或</text>
+            <text x="254" y="122" class="t mid f12">限流等待多 或</text>
+            <text x="254" y="142" class="t-sm mid">锁等待 / 死锁恶化</text>
+
+            <path d="M90,152 V164" class="ln-purple-s" marker-end="url(#m3c)"/>
+            <path d="M254,152 V164" class="ln-purple-s" marker-end="url(#m3c)"/>
+
+            <rect x="12" y="168" width="156" height="36" rx="9" class="bx-green"/>
+            <text x="90" y="191" class="t-b c-green mid f12">加性增 +2（慢慢加）</text>
+
+            <rect x="176" y="168" width="156" height="36" rx="9" class="bx-red"/>
+            <text x="254" y="191" class="t-b c-red mid f12">乘性减 -1（快速收）</text>
+
+            <path d="M90,204 V218" class="ln-purple-s" marker-end="url(#m3c)"/>
+            <path d="M254,204 V218" class="ln-purple-s" marker-end="url(#m3c)"/>
+
+            <rect x="14" y="222" width="316" height="40" rx="10" class="bx-purple"/>
+            <text x="172" y="247" class="f13 t-b c-purple mid">SetLimit 更新并发名额 N</text>
+
+            <path d="M330,242 H346 V38 H334" class="ln-purple" marker-end="url(#m3c)"/>
+
+            <path d="M172,262 V274" class="ln-purple-s" marker-end="url(#m3c)"/>
+
+            <rect x="14" y="278" width="316" height="64" rx="10" class="tint-purple"/>
+            <text x="30" y="302" class="t">防抖：连续 3 次满足才扩</text>
+            <text x="30" y="324" class="t">连续 6 次满足才缩 · 冷却 30s</text>
+
+            <rect x="14" y="354" width="316" height="38" rx="10" class="bx-orange"/>
+            <text x="172" y="378" class="t-b c-orange mid">边界：Min 2 / Max 30（初始 10）</text>
+          </svg>
+        </div>
+        <p class="note"><b>旁注：</b>AIMD 思路同 TCP 拥塞控制——没撞墙慢慢加，撞墙快退。用 DB 耗时或等待时间当撞墙信号，比看队列长度可靠。</p>
+      </div>
+
+    </div>
+  </section>
+
+  <!-- ============ FIG 4 ============ -->
+  <section class="card" id="fig4">
+    <div class="sec-head">
+      <span class="idx">FIG 04</span>
+      <h2>断线重连规则</h2>
+      <p class="sub">连接一断，RabbitMQ 会把所有未 ACK 的消息重新投递。左栏是会导致乱序的错误做法，右栏是正确做法。</p>
+    </div>
+    <div class="fig">
+      <svg viewBox="0 0 1160 460" width="100%" role="img" aria-label="断线重连规则左右对照图">
+        <defs>
+          <marker id="m4r" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#DC2626"/></marker>
+          <marker id="m4g" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#059669"/></marker>
+        </defs>
+
+        <!-- 左栏：错误做法 -->
+        <rect x="20" y="20" width="550" height="340" rx="14" class="tint-red"/>
+        <rect x="40" y="32" width="64" height="24" rx="12" fill="#DC2626"/>
+        <text x="72" y="49" class="t-sm t-b mid c-white">错误</text>
+        <text x="116" y="50" class="f14 t-b c-red">错误做法：边重连边跑旧内存</text>
+
+        <rect x="40" y="72" width="510" height="46" rx="9" class="bx-w-red"/>
+        <text x="56" y="100" class="t">① 连接断开 → RabbitMQ 重投所有未 ACK 消息</text>
+        <path d="M295,118 V132" class="ln-red" marker-end="url(#m4r)"/>
+
+        <rect x="40" y="136" width="510" height="46" rx="9" class="bx-w-red"/>
+        <text x="56" y="164" class="t">② 旧管道内存里，M4 还在执行</text>
+        <path d="M295,182 V196" class="ln-red" marker-end="url(#m4r)"/>
+
+        <rect x="40" y="200" width="510" height="46" rx="9" class="bx-w-red"/>
+        <text x="56" y="228" class="t">③ 重连后 M3 重投进入同一分区，排在 M4 后面</text>
+        <path d="M295,246 V262" class="ln-red" marker-end="url(#m4r)"/>
+
+        <rect x="40" y="266" width="510" height="68" rx="10" fill="#FEE2E2" stroke="#DC2626" stroke-width="1.5"/>
+        <text x="295" y="296" class="f14 t-b c-red mid">实际执行顺序：M4 → M3</text>
+        <text x="295" y="320" class="t c-red mid">同一 business_id 乱序</text>
+
+        <!-- 右栏：正确做法 -->
+        <rect x="590" y="20" width="550" height="340" rx="14" class="tint-green"/>
+        <rect x="610" y="32" width="64" height="24" rx="12" fill="#059669"/>
+        <text x="642" y="49" class="t-sm t-b mid c-white">正确</text>
+        <text x="686" y="50" class="f14 t-b c-green">正确做法：断线就丢弃旧管道</text>
+
+        <rect x="610" y="72" width="510" height="56" rx="9" class="bx-w-green"/>
+        <text x="626" y="95" class="t">① 连接 / channel 一断 → 立刻取消并丢弃旧管道中</text>
+        <text x="626" y="116" class="t">所有在途与缓冲消息（交给 RabbitMQ 重投）</text>
+        <path d="M865,128 V138" class="ln-green" marker-end="url(#m4g)"/>
+
+        <rect x="610" y="142" width="510" height="42" rx="9" class="bx-w-green"/>
+        <text x="626" y="168" class="t">② 等旧事务回滚结束（确认旧内存已清空）</text>
+        <path d="M865,184 V194" class="ln-green" marker-end="url(#m4g)"/>
+
+        <rect x="610" y="198" width="510" height="42" rx="9" class="bx-w-green"/>
+        <text x="626" y="224" class="t">③ 退避后重连，从干净管道重新消费</text>
+        <path d="M865,240 V262" class="ln-green" marker-end="url(#m4g)"/>
+
+        <rect x="610" y="266" width="510" height="68" rx="10" fill="#D1FAE5" stroke="#059669" stroke-width="1.5"/>
+        <text x="865" y="296" class="f14 t-b c-green mid">重投的 M3、M4 按序消费：M3 → M4</text>
+        <text x="865" y="320" class="t c-green mid">顺序正确；未 ACK 由重投 + 幂等兜底</text>
+
+        <!-- 规则条 -->
+        <rect x="20" y="380" width="1120" height="56" rx="12" fill="#14181F"/>
+        <text x="580" y="414" class="f14 t-b mid c-white">铁律：绝不能边重连边跑旧内存 —— 先取消旧管道、等旧事务回滚，再从干净管道重连</text>
+      </svg>
+    </div>
+    <p class="cap"><b>为什么危险：</b>断线后 RabbitMQ 以为没收到 ACK 的消息都没送达，于是重投；但旧进程内存里的 M4 还在跑。若两者并存，M3 会排在 M4 后面，同一 business_id 直接乱序。</p>
+  </section>
+
+  <!-- ============ FIG 5 ============ -->
+  <section class="card" id="fig5">
+    <div class="sec-head">
+      <span class="idx">FIG 05</span>
+      <h2>失败处理决策树</h2>
+      <p class="sub">处理失败时只分两条路：瞬时错误（死锁、锁等待超时、连接断开、context 超时）原地退避有限重试；其余非瞬时错误直接 DLQ。</p>
+    </div>
+    <div class="fig">
+      <svg viewBox="0 0 1160 700" width="100%" role="img" aria-label="失败处理决策树">
+        <defs>
+          <marker id="m5r" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#DC2626"/></marker>
+          <marker id="m5o" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#EA580C"/></marker>
+          <marker id="m5b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#2563EB"/></marker>
+        </defs>
+
+        <!-- 起点 -->
+        <rect x="410" y="14" width="340" height="44" rx="10" class="bx-red"/>
+        <text x="580" y="42" class="f14 t-b c-red mid">消息处理失败（事务回滚，未 ACK）</text>
+        <path d="M580,58 V74" class="ln-red" marker-end="url(#m5r)"/>
+
+        <!-- 决策菱形 -->
+        <polygon points="580,78 830,164 580,250 330,164" fill="#FEF3F3" stroke="#DC2626" stroke-width="1.8"/>
+        <text x="580" y="158" class="f14 t-b c-red mid">是否瞬时错误？</text>
+        <text x="580" y="186" class="f12 c-red mid">死锁 · 锁等待超时 · 连接断 · context 超时</text>
+
+        <!-- 是 -->
+        <path d="M330,164 H180 V278" class="ln-red" marker-end="url(#m5r)"/>
+        <text x="256" y="154" class="f12 t-b c-red mid">是</text>
+
+        <rect x="40" y="282" width="280" height="46" rx="10" class="bx-orange"/>
+        <text x="180" y="310" class="f13 t-b c-orange mid">① 释放 DB 许可</text>
+        <path d="M180,328 V346" class="ln-orange" marker-end="url(#m5o)"/>
+
+        <rect x="40" y="350" width="280" height="66" rx="10" class="bx-blue"/>
+        <text x="180" y="376" class="f13 t-b mid">② 退避几十 ~ 几百 ms</text>
+        <text x="180" y="398" class="t-sm mid">sleep 期间不占许可 · 带随机抖动</text>
+        <path d="M180,416 V430" class="ln-blue" marker-end="url(#m5b)"/>
+
+        <rect x="40" y="434" width="280" height="46" rx="10" class="bx-blue"/>
+        <text x="180" y="462" class="f13 t-b mid">③ 原地重试（最多 2–3 次）</text>
+        <path d="M180,480 V504" class="ln-blue" marker-end="url(#m5b)"/>
+
+        <polygon points="180,508 300,548 180,588 60,548" fill="#FFF8F1" stroke="#EA580C" stroke-width="1.8"/>
+        <text x="180" y="553" class="f12 t-b c-orange mid">重试成功？</text>
+
+        <!-- 成功 -->
+        <path d="M180,588 V610" class="ln-orange" marker-end="url(#m5o)"/>
+        <text x="192" y="602" class="f12 t-b c-green">成功</text>
+        <rect x="20" y="614" width="320" height="60" rx="10" class="bx-green"/>
+        <text x="180" y="640" class="f14 t-b c-green mid">正常 Commit + ACK</text>
+        <text x="180" y="660" class="t-sm mid">消息从队列消失，顺序继续</text>
+
+        <!-- 仍失败 -->
+        <path d="M300,548 H518" class="ln-red" marker-end="url(#m5r)"/>
+        <text x="404" y="538" class="f12 t-b c-red mid">仍失败</text>
+
+        <!-- 否 -->
+        <path d="M830,164 H1010 V534 H944" class="ln-red" marker-end="url(#m5r)"/>
+        <text x="846" y="154" class="f12 t-b c-red">否：非瞬时错误（如业务错误等）</text>
+
+        <!-- DLQ -->
+        <rect x="520" y="490" width="420" height="92" rx="12" class="bx-red"/>
+        <text x="540" y="522" class="f14 t-b c-red">写入 DLQ + ACK 原消息</text>
+        <text x="540" y="546" class="t">DLQ = 死信队列，放处理不了的消息</text>
+        <text x="540" y="568" class="t">ACK 后分区继续走，一条毒消息不挡整个分区</text>
+      </svg>
+    </div>
+    <ol class="notes">
+      <li><b>为什么 DLQ + ACK：</b>让分区继续走，避免一条毒消息挡住整个分区——一个分区里混着多个 business_id。</li>
+      <li><b>为什么不会越序：</b>分区串行天然保证同一 business_id 前序未成功时，后续消息不会越过它执行。</li>
+      <li><b>为什么要有 context 超时：</b>每条消息 5s 超时中断，防止一条卡死永久占住限流许可（会话级 <code>innodb_lock_wait_timeout</code> 也建议调到 3s 左右）。</li>
+    </ol>
+  </section>
+
+  <!-- ============ FIG 6 ============ -->
+  <section class="card" id="fig6">
+    <div class="sec-head">
+      <span class="idx">FIG 06</span>
+      <h2>切流上线与优雅退出</h2>
+      <p class="sub">同一队列同一时刻只能有一个消费者进程；Go 收到 SIGTERM 后先收尾再退出，截止时间必须小于 Supervisor 的 stopwaitsecs。</p>
+    </div>
+    <div class="fig">
+      <svg viewBox="0 0 1160 520" width="100%" role="img" aria-label="切流上线与优雅退出示意图">
+        <defs>
+          <marker id="m6s" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#64748B"/></marker>
+          <marker id="m6b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#2563EB"/></marker>
+        </defs>
+
+        <!-- 左：切流 -->
+        <text x="30" y="28" class="f13 t-b">切流：同一时刻只能有一个消费者</text>
+
+        <rect x="150" y="44" width="270" height="44" rx="10" class="bx-gray"/>
+        <text x="285" y="72" class="f13 t-b mid">Supervisor 守护进程</text>
+        <path d="M285,88 V104" class="ln-gray" marker-end="url(#m6s)"/>
+
+        <rect x="150" y="108" width="270" height="44" rx="10" class="bx-red"/>
+        <text x="285" y="136" class="f13 t-b c-red mid">① 停 PHP 消费者进程</text>
+        <path d="M285,152 V168" class="ln-gray" marker-end="url(#m6s)"/>
+
+        <rect x="150" y="172" width="270" height="44" rx="10" class="bx-green"/>
+        <text x="285" y="200" class="f13 t-b c-green mid">② 启动 Go 消费者进程</text>
+        <path d="M285,216 V232" class="ln-green" marker-end="url(#m6b)"/>
+
+        <rect x="150" y="236" width="270" height="44" rx="10" class="bx-green"/>
+        <text x="285" y="264" class="f13 t-b c-green mid">③ Go 独占队列，开始消费</text>
+
+        <rect x="30" y="296" width="510" height="42" rx="10" class="tint-gray dash"/>
+        <text x="285" y="322" class="t-sm mid">回滚反之：停 Go 消费者进程 → 启动 PHP 消费者进程</text>
+
+        <!-- 禁止同时消费 -->
+        <rect x="30" y="354" width="510" height="142" rx="14" class="tint-red"/>
+        <circle cx="92" cy="424" r="30" fill="#FFFFFF" stroke="#DC2626" stroke-width="4"/>
+        <line x1="71" y1="403" x2="113" y2="445" stroke="#DC2626" stroke-width="4" stroke-linecap="round"/>
+        <text x="142" y="400" class="f14 t-b c-red">禁止：PHP 与 Go 同时消费同一队列</text>
+        <text x="142" y="426" class="t">同一 business_id 消息会被两个进程穿插执行</text>
+        <text x="142" y="450" class="t">顺序直接破坏，且这种乱序很难事后修复</text>
+        <text x="142" y="474" class="t">正确姿势：停一个，再启另一个</text>
+
+        <!-- 右：优雅退出 -->
+        <text x="610" y="28" class="f13 t-b">优雅退出：收到 SIGTERM 之后</text>
+
+        <rect x="610" y="44" width="510" height="40" rx="10" class="bx-blue"/>
+        <text x="626" y="69" class="t">① 收到 SIGTERM（Supervisor 发出的停止信号）</text>
+        <path d="M865,84 V98" class="ln-blue" marker-end="url(#m6b)"/>
+
+        <rect x="610" y="100" width="510" height="40" rx="10" class="bx-blue"/>
+        <text x="626" y="125" class="t">② 停止接收新消息（关掉接收循环）</text>
+        <path d="M865,140 V154" class="ln-blue" marker-end="url(#m6b)"/>
+
+        <rect x="610" y="156" width="510" height="40" rx="10" class="bx-blue"/>
+        <text x="626" y="181" class="t">③ 尽量处理完缓冲中的消息</text>
+        <path d="M865,196 V210" class="ln-blue" marker-end="url(#m6b)"/>
+
+        <rect x="610" y="212" width="510" height="40" rx="10" class="bx-blue"/>
+        <text x="626" y="237" class="t">④ 到截止时间立刻退出，不再等新消息</text>
+
+        <rect x="610" y="268" width="510" height="92" rx="12" class="tint-orange"/>
+        <text x="626" y="294" class="f13 t-b c-orange">截止时间必须小于 Supervisor 的 stopwaitsecs</text>
+        <text x="626" y="316" class="t">Supervisor 默认 10s，建议配 15–30s</text>
+        <text x="626" y="338" class="t">否则会被强杀：未 ACK 消息靠重投 + 幂等兜底</text>
+
+        <rect x="610" y="374" width="510" height="104" rx="12" class="tint-gray"/>
+        <text x="626" y="398" class="f13 t-b">时间关系</text>
+        <rect x="626" y="408" width="290" height="24" rx="5" fill="#059669"/>
+        <text x="771" y="425" class="f12 mid c-white">优雅退出截止时间</text>
+        <rect x="920" y="408" width="170" height="24" rx="5" fill="#DC2626"/>
+        <text x="1005" y="425" class="f12 mid c-white">stopwaitsecs 余量</text>
+        <text x="626" y="452" class="t-sm">stopwaitsecs 必须大于截止时间（默认 10s，建议 15–30s）</text>
+      </svg>
+    </div>
+    <div class="checks">
+      <div class="check"><span class="n">01</span><span><code>stopsignal=TERM</code> — 发 TERM 信号，让 Go 走优雅退出流程</span></div>
+      <div class="check"><span class="n">02</span><span><code>stopwaitsecs</code> 15–30s — 大于优雅退出截止时间（默认 10s 不够）</span></div>
+      <div class="check"><span class="n">03</span><span><code>autorestart=unexpected</code> — 异常退出才重启，正常停止不重启</span></div>
+      <div class="check"><span class="n">04</span><span><code>numprocs=1</code> — 只允许一个实例，防止误开多实例破序</span></div>
+    </div>
+    <p class="cap"><b>术语：</b>Supervisor 是进程守护工具（负责启动 / 重启 / 停止进程）；SIGTERM 是「请优雅退出」的停止信号；优雅退出 = 先停止收新消息、处理完手头的，再退出，不硬切。</p>
+  </section>
+
+  <!-- ============ FIG 7 ============ -->
+  <section class="card" id="fig7">
+    <div class="sec-head">
+      <span class="idx">FIG 07</span>
+      <h2>分阶段路线图</h2>
+      <p class="sub">先正确，再并发；先固定并发，再动态调度。每完成一个 Phase 先过验收，再进入下一个。</p>
+    </div>
+    <div class="fig">
+      <svg viewBox="0 0 1160 360" width="100%" role="img" aria-label="Phase 0 到 Phase 8 分阶段路线图">
+        <defs>
+          <marker id="m7b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#2563EB"/></marker>
+        </defs>
+
+        <!-- Row 1: Phase 0 - 4 -->
+        <rect x="16" y="24" width="196" height="120" rx="12" class="bx-blue"/>
+        <text x="32" y="50" class="mono f12 t-b c-blue">PHASE 0</text>
+        <text x="32" y="78" class="f13 t-b">骨架与消息契约</text>
+        <text x="32" y="102" class="t-sm">配置 · 日志 · 消息结构</text>
+        <text x="32" y="122" class="t-sm">先跑通 go test ./...</text>
+        <path d="M214,84 H242" class="ln-blue" marker-end="url(#m7b)"/>
+
+        <rect x="244" y="24" width="196" height="120" rx="12" class="bx-blue"/>
+        <text x="260" y="50" class="mono f12 t-b c-blue">PHASE 1</text>
+        <text x="260" y="78" class="f13 t-b">单消费者 + 手动 ACK</text>
+        <text x="260" y="102" class="t-sm">prefetch · 手动 ACK</text>
+        <text x="260" y="122" class="t-sm">SIGTERM 优雅退出</text>
+        <path d="M442,84 H470" class="ln-blue" marker-end="url(#m7b)"/>
+
+        <rect x="472" y="24" width="196" height="120" rx="12" class="bx-blue"/>
+        <text x="488" y="50" class="mono f12 t-b c-blue">PHASE 2</text>
+        <text x="488" y="78" class="f13 t-b">按 business_id 分区</text>
+        <text x="488" y="102" class="t-sm">有界 channel = prefetch</text>
+        <text x="488" y="122" class="t-sm">同 key 串行 · 跨 key 并发</text>
+        <path d="M670,84 H698" class="ln-blue" marker-end="url(#m7b)"/>
+
+        <rect x="700" y="24" width="196" height="120" rx="12" class="bx-blue"/>
+        <text x="716" y="50" class="mono f12 t-b c-blue">PHASE 3</text>
+        <text x="716" y="78" class="f13 t-b">事务 + 幂等 + 恢复</text>
+        <text x="716" y="102" class="t-sm">consumer_inbox 幂等</text>
+        <text x="716" y="122" class="t-sm">瞬时重试 · DLQ + ACK</text>
+        <path d="M898,84 H926" class="ln-blue" marker-end="url(#m7b)"/>
+
+        <rect x="928" y="24" width="196" height="120" rx="12" class="bx-blue"/>
+        <text x="944" y="50" class="mono f12 t-b c-blue">PHASE 4</text>
+        <text x="944" y="78" class="f13 t-b">全局 DB Limiter</text>
+        <text x="944" y="102" class="t-sm">令牌桶 · 动态调大小</text>
+        <text x="944" y="122" class="t-sm">事务前获取 · 结束后释放</text>
+
+        <!-- 蛇形连接 -->
+        <path d="M1124,84 H1144 V274 H1128" class="ln-blue" marker-end="url(#m7b)"/>
+
+        <!-- Row 2: Phase 5 - 8（从右到左） -->
+        <rect x="928" y="214" width="196" height="120" rx="12" class="bx-blue"/>
+        <text x="944" y="240" class="mono f12 t-b c-blue">PHASE 5</text>
+        <text x="944" y="268" class="f13 t-b">监控与指标</text>
+        <text x="944" y="292" class="t-sm">queue_ready · 等待数</text>
+        <text x="944" y="312" class="t-sm">事务 P95 · 死锁计数</text>
+        <path d="M928,274 H898" class="ln-blue" marker-end="url(#m7b)"/>
+
+        <rect x="700" y="214" width="196" height="120" rx="12" class="bx-purple"/>
+        <text x="716" y="240" class="mono f12 t-b c-purple">PHASE 6</text>
+        <text x="716" y="268" class="f13 t-b">动态调度 AIMD</text>
+        <text x="716" y="292" class="t-sm">本地指标 → SetLimit</text>
+        <text x="716" y="312" class="t-sm">防抖 · Min 2 / Max 30</text>
+        <path d="M700,274 H670" class="ln-blue" marker-end="url(#m7b)"/>
+
+        <rect x="472" y="214" width="196" height="120" rx="12" class="bx-gray dash"/>
+        <text x="488" y="240" class="mono f12 t-b t-sm">PHASE 7</text>
+        <text x="488" y="268" class="f12 t-b">Prometheus / Grafana</text>
+        <text x="488" y="292" class="t-sm">可选，不阻塞 Phase 6</text>
+        <text x="488" y="312" class="t-sm">看板与长期趋势</text>
+        <path d="M472,274 H442" class="ln-blue" marker-end="url(#m7b)"/>
+
+        <rect x="244" y="214" width="196" height="120" rx="12" class="bx-green"/>
+        <text x="260" y="240" class="mono f12 t-b c-green">PHASE 8</text>
+        <text x="260" y="268" class="f13 t-b">压测 + 切流上线</text>
+        <text x="260" y="292" class="t-sm">对比数据 · 故障测试</text>
+        <text x="260" y="312" class="t-sm">Supervisor 规范切流</text>
+        <path d="M244,274 H216" class="ln-blue" marker-end="url(#m7b)"/>
+
+        <!-- 终点 -->
+        <rect x="16" y="214" width="196" height="120" rx="12" class="tint-gray dash"/>
+        <text x="32" y="244" class="f13 t-b">上线判定</text>
+        <text x="32" y="268" class="t-sm">顺序不错 · 不丢消息</text>
+        <text x="32" y="290" class="t-sm">幂等 · 并发可控</text>
+        <text x="32" y="312" class="t-sm">压测有量化收益</text>
+      </svg>
+    </div>
+    <p class="cap"><b>注意：</b>Phase 编号到 8 为止，没有后续编号；Phase 7（Prometheus / Grafana）可选，不阻塞 Phase 6 动态调度上线。</p>
+  </section>
+
+  <footer>依据 docs/DESIGN.md V1.1 整理，权威内容以设计文档为准</footer>
+</div>
+</body>
+</html>
