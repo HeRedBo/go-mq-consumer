@@ -28,6 +28,7 @@ mysql:
 consumer:
   partition_count: 16
   prefetch: 50
+  message_timeout: 5s
 `
 
 func writeConfigFile(t *testing.T, content string) string {
@@ -59,6 +60,7 @@ func TestRunConnectFailure(t *testing.T) {
 		"queue=test.queue",
 		"prefetch=50",
 		"partition_count=16",
+		"message_timeout=5s",
 	}
 	for _, want := range wantParts {
 		if !strings.Contains(out, want) {
@@ -112,6 +114,7 @@ mysql:
 consumer:
   partition_count: 16
   prefetch: 50
+  message_timeout: ""
 `
 	path := writeConfigFile(t, invalidConfig)
 
@@ -120,7 +123,7 @@ consumer:
 	if err == nil {
 		t.Fatal("Run() error = nil, want error")
 	}
-	for _, want := range []string{"rabbitmq.queue is required", "mysql.dsn is required"} {
+	for _, want := range []string{"rabbitmq.queue is required", "mysql.dsn is required", "consumer.message_timeout is required"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("Run() error = %q, want it to contain %q", err, want)
 		}

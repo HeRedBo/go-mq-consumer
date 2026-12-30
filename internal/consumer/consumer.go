@@ -16,6 +16,8 @@ import (
 	"github.com/HeRedBo/go-mq-consumer/internal/handler"
 	"github.com/HeRedBo/go-mq-consumer/internal/message"
 	"github.com/HeRedBo/go-mq-consumer/internal/partition"
+	"github.com/HeRedBo/go-mq-consumer/internal/rabbitmq"
+	"github.com/HeRedBo/go-mq-consumer/internal/retry"
 )
 
 const (
@@ -30,6 +32,7 @@ type Options struct {
 	Queue           string
 	PartitionCount  int
 	Prefetch        int
+	MessageTimeout  time.Duration
 	ShutdownTimeout time.Duration
 	Logger          *slog.Logger
 	Handler         handler.Handler
@@ -50,6 +53,7 @@ type Consumer struct {
 	connection      *amqp.Connection
 	queue           string
 	prefetch        int
+	messageTimeout  time.Duration
 	shutdownTimeout time.Duration
 	logger          *slog.Logger
 	handler         handler.Handler
@@ -73,6 +77,9 @@ func New(opts Options) (*Consumer, error) {
 	}
 	if opts.Prefetch < 1 {
 		return nil, errors.New("consumer: prefetch must be at least 1")
+	}
+	if opts.MessageTimeout <= 0 {
+		return nil, errors.New("consumer: message timeout must be greater than 0")
 	}
 	if opts.ShutdownTimeout <= 0 {
 		return nil, errors.New("consumer: shutdown timeout must be greater than 0")
@@ -99,6 +106,7 @@ func New(opts Options) (*Consumer, error) {
 		connection:      opts.Connection,
 		queue:           opts.Queue,
 		prefetch:        opts.Prefetch,
+		messageTimeout:  opts.MessageTimeout,
 		shutdownTimeout: opts.ShutdownTimeout,
 		logger:          opts.Logger,
 		handler:         opts.Handler,
@@ -142,6 +150,13 @@ func (c *Consumer) Run(ctx context.Context) error {
 		return fmt.Errorf("consume queue %q: %w", c.queue, err)
 	}
 
+	// DLQ 发布使用独立于消费 Channel 的发布 Channel（AMQP Channel 非并发安全）。
+	publishCh, err := c.connection.Channel()
+	if err != nil {
+		return fmt.Errorf("open dlq publish channel for queue %q: %w", c.queue, err)
+	}
+	dlqPublisher := retry.NewPublisher(publishCh, rabbitmq.DLQName(c.queue))
+
 	// pipelineCtx 仅在异常断线时取消，用于立刻中断在途 handler；
 	// 优雅停机不会取消它，而是由统一 shutdownDeadline 控制剩余处理时间。
 	pipelineCtx, cancelPipeline := context.WithCancel(context.Background())
@@ -153,14 +168,18 @@ func (c *Consumer) Run(ctx context.Context) error {
 	var executorWG sync.WaitGroup
 	executorWG.Add(len(c.partitions))
 	for _, p := range c.partitions {
-		executor := partition.NewExecutor(
-			p,
-			c.handler,
-			ackManager,
-			c.logger,
-			c.shutdownTimeout,
-			shutdownState,
-		)
+		executor := partition.NewExecutor(partition.ExecutorOptions{
+			Partition:      p,
+			Handler:        c.handler,
+			Acker:          ackManager,
+			DLQ:            dlqPublisher,
+			Logger:         c.logger,
+			MessageTimeout: c.messageTimeout,
+			State:          shutdownState,
+			Classify:       retry.Classify,
+			RetryPolicy:    retry.DefaultPolicy(),
+			DLQName:        rabbitmq.DLQName(c.queue),
+		})
 		go func(ex *partition.Executor) {
 			defer executorWG.Done()
 			ex.Run(pipelineCtx)
@@ -243,7 +262,7 @@ receiveLoop:
 				graceful = true
 				break receiveLoop
 			}
-			if err := c.dispatch(d, ackManager, shuttingDown, pipelineCtx); err != nil {
+			if err := c.dispatch(d, ackManager, dlqPublisher, shuttingDown, pipelineCtx); err != nil {
 				c.logger.Error("failed to dispatch message", "delivery_tag", d.DeliveryTag, "error", err)
 				runErr = err
 				break receiveLoop
@@ -261,12 +280,15 @@ receiveLoop:
 		c.closePartitions()
 		executorWG.Wait()
 
+		dlqPublisher.Stop()
+
 		stopCtx, stopCancel := context.WithDeadline(context.Background(), shutdownDeadline)
 		if err := ackManager.Stop(stopCtx); err != nil {
 			c.logger.Warn("ack manager did not stop before shutdown deadline", "error", err)
 		}
 		stopCancel()
 
+		closePublishChannel(publishCh, c.logger)
 		c.logShutdownStats()
 		return nil
 	}
@@ -280,19 +302,25 @@ receiveLoop:
 	c.closePartitions()
 	executorWG.Wait()
 
+	dlqPublisher.Stop()
+
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), c.shutdownTimeout)
 	if err := ackManager.Stop(stopCtx); err != nil {
 		c.logger.Warn("ack manager stop failed", "error", err)
 	}
 	stopCancel()
 
+	closePublishChannel(publishCh, c.logger)
+
 	return runErr
 }
 
-// dispatch 解析单条 Delivery 并写入对应分区；解析或路由失败时按失败策略 Nack。
+// dispatch 解析单条 Delivery 并写入对应分区；解析或路由失败时按失败策略写 DLQ 后 ACK，
+// DLQ 写入失败则 Nack(requeue=true)，停机 drain 期不写 DLQ 直接 Nack(requeue=true)。
 func (c *Consumer) dispatch(
 	d amqp.Delivery,
 	ackManager *ack.Manager,
+	dlqPublisher *retry.Publisher,
 	shuttingDown bool,
 	pipelineCtx context.Context,
 ) error {
@@ -307,12 +335,14 @@ func (c *Consumer) dispatch(
 			"error", err,
 			"body", bodyPreview(d.Body),
 		)
-		// 用户确认口径：正常期失败 Nack(requeue=false) 继续处理后续消息；停机 drain 期失败 Nack(requeue=true)。
-		ackManager.Nack(d.DeliveryTag, shuttingDown)
+		c.rejectDelivery(d, ackManager, dlqPublisher, shuttingDown, pipelineCtx, "", d.MessageId, err)
 		return nil
 	}
 
 	msg.MessageID = d.MessageId
+	if msg.MessageID == "" {
+		msg.MessageID = message.DeriveMessageID(msg.BusinessID, msg.Payload)
+	}
 	msg.ReceivedAt = receivedAt
 
 	partitionID, err := c.router.Route(msg)
@@ -323,7 +353,7 @@ func (c *Consumer) dispatch(
 			"business_id", msg.BusinessID,
 			"error", err,
 		)
-		ackManager.Nack(d.DeliveryTag, shuttingDown)
+		c.rejectDelivery(d, ackManager, dlqPublisher, shuttingDown, pipelineCtx, msg.MessageID, msg.BusinessID, err)
 		return nil
 	}
 
@@ -336,6 +366,86 @@ func (c *Consumer) dispatch(
 		return fmt.Errorf("submit message to partition %d: %w", partitionID, err)
 	}
 	return nil
+}
+
+// rejectDelivery 处理解析/路由阶段的失败消息：
+// 正常期先把原始 body 写入 DLQ，成功后 ACK 原消息；DLQ 失败则 Nack(requeue=true) 不丢消息。
+// 停机 drain 期不写 DLQ，直接 Nack(requeue=true)；pipeline 取消（断线）不 ACK 不 NACK。
+func (c *Consumer) rejectDelivery(
+	d amqp.Delivery,
+	ackManager *ack.Manager,
+	dlqPublisher *retry.Publisher,
+	shuttingDown bool,
+	pipelineCtx context.Context,
+	messageID, businessID string,
+	cause error,
+) {
+	dlqName := rabbitmq.DLQName(c.queue)
+
+	if shuttingDown {
+		ackManager.Nack(d.DeliveryTag, true)
+		return
+	}
+	if pipelineCtx.Err() != nil {
+		c.logger.Warn("message rejected after pipeline cancellation, skipping ack/nack",
+			"delivery_tag", d.DeliveryTag,
+			"message_id", messageID,
+			"business_id", businessID,
+			"error", cause,
+		)
+		return
+	}
+
+	dlqCtx, cancel := context.WithTimeout(pipelineCtx, c.messageTimeout)
+	publishErr := dlqPublisher.Publish(dlqCtx, retry.DLQMessage{
+		MessageID:  messageID,
+		BusinessID: businessID,
+		Payload:    d.Body,
+		Error:      cause.Error(),
+		ErrorClass: retry.ErrorClassPermanent,
+		Attempts:   1,
+		FailedAt:   time.Now(),
+	})
+	cancel()
+
+	if pipelineCtx.Err() != nil {
+		c.logger.Warn("dlq publish interrupted by pipeline cancellation, skipping ack/nack",
+			"delivery_tag", d.DeliveryTag,
+			"message_id", messageID,
+			"business_id", businessID,
+		)
+		return
+	}
+
+	if publishErr != nil {
+		c.logger.Error("failed to publish message to dlq",
+			"delivery_tag", d.DeliveryTag,
+			"message_id", messageID,
+			"business_id", businessID,
+			"dlq", dlqName,
+			"error", publishErr,
+			"original_error", cause,
+		)
+		ackManager.Nack(d.DeliveryTag, true)
+		return
+	}
+
+	ackManager.Ack(d.DeliveryTag)
+	c.logger.Error("message failed and sent to dlq",
+		"delivery_tag", d.DeliveryTag,
+		"message_id", messageID,
+		"business_id", businessID,
+		"attempts", 1,
+		"error_class", retry.ErrorClassPermanent.String(),
+		"dlq", dlqName,
+		"error", cause,
+	)
+}
+
+func closePublishChannel(ch *amqp.Channel, logger *slog.Logger) {
+	if err := ch.Close(); err != nil && !errors.Is(err, amqp.ErrClosed) {
+		logger.Warn("failed to close dlq publish channel", "error", err)
+	}
 }
 
 func (c *Consumer) closePartitions() {

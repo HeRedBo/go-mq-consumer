@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/HeRedBo/go-mq-consumer/internal/message"
+	"github.com/HeRedBo/go-mq-consumer/internal/retry"
 )
 
 type ackRecord struct {
@@ -102,7 +103,15 @@ func TestExecutorProcessesSeriallyInFIFOOrder(t *testing.T) {
 	acker := &fakeAcker{}
 	state := &ShutdownState{}
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
-	exec := NewExecutor(p, h, acker, logger, time.Second, state)
+	exec := NewExecutor(ExecutorOptions{
+		Partition:      p,
+		Handler:        h,
+		Acker:          acker,
+		DLQ:            &fakeDLQ{},
+		Logger:         logger,
+		MessageTimeout: time.Second,
+		State:          state,
+	})
 	exec.Run(context.Background())
 
 	wantOrder := []string{"msg-1", "msg-2", "msg-3"}
@@ -130,7 +139,7 @@ func TestExecutorProcessesSeriallyInFIFOOrder(t *testing.T) {
 	}
 }
 
-func TestExecutorFailureNacksWithoutRequeueAndContinues(t *testing.T) {
+func TestExecutorPermanentFailureSendsDLQThenAcksAndContinues(t *testing.T) {
 	p := New(0, 4)
 	submitTestTasks(t, p, 1, 2, 3)
 	p.Close()
@@ -154,20 +163,41 @@ func TestExecutorFailureNacksWithoutRequeueAndContinues(t *testing.T) {
 	})
 
 	acker := &fakeAcker{}
+	dlq := &fakeDLQ{}
 	state := &ShutdownState{}
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
-	exec := NewExecutor(p, h, acker, logger, time.Second, state)
+	exec := NewExecutor(ExecutorOptions{
+		Partition:      p,
+		Handler:        h,
+		Acker:          acker,
+		DLQ:            dlq,
+		Logger:         logger,
+		MessageTimeout: time.Second,
+		State:          state,
+		DLQName:        "test.dlq",
+	})
 	exec.Run(context.Background())
 
 	if len(order) != 3 || order[0] != 1 || order[1] != 2 || order[2] != 3 {
 		t.Fatalf("handler order = %v, want [1 2 3]", order)
 	}
 	wantAcks := []ackRecord{
-		{tag: 1, nack: true, requeue: false},
+		{tag: 1},
 		{tag: 2},
 		{tag: 3},
 	}
 	assertAckRecords(t, acker.snapshot(), wantAcks)
+
+	calls := dlq.snapshot()
+	if len(calls) != 1 {
+		t.Fatalf("dlq calls = %d, want 1", len(calls))
+	}
+	if calls[0].msg.MessageID != "msg-1" || calls[0].msg.BusinessID != "biz" {
+		t.Errorf("dlq msg id/business = %q/%q, want msg-1/biz", calls[0].msg.MessageID, calls[0].msg.BusinessID)
+	}
+	if calls[0].msg.ErrorClass != retry.ErrorClassPermanent || calls[0].msg.Attempts != 1 {
+		t.Errorf("dlq error_class/attempts = %q/%d, want permanent/1", calls[0].msg.ErrorClass, calls[0].msg.Attempts)
+	}
 
 	stats := p.Stats()
 	if stats.Processed != 2 || stats.Failed != 1 {
@@ -193,14 +223,27 @@ func TestExecutorShutdownFailureRequeuesAndUsesShutdownDeadline(t *testing.T) {
 	})
 
 	acker := &fakeAcker{}
+	dlq := &fakeDLQ{}
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
-	exec := NewExecutor(p, h, acker, logger, 10*time.Second, state)
+	exec := NewExecutor(ExecutorOptions{
+		Partition:      p,
+		Handler:        h,
+		Acker:          acker,
+		DLQ:            dlq,
+		Logger:         logger,
+		MessageTimeout: time.Second,
+		State:          state,
+		DLQName:        "test.dlq",
+	})
 	exec.Run(context.Background())
 
 	if !gotDeadline.Equal(deadline) {
 		t.Errorf("handler ctx deadline = %s, want shutdown deadline %s", gotDeadline, deadline)
 	}
 	assertAckRecords(t, acker.snapshot(), []ackRecord{{tag: 7, nack: true, requeue: true}})
+	if calls := dlq.snapshot(); len(calls) != 0 {
+		t.Errorf("dlq calls = %d, want 0 during shutdown drain", len(calls))
+	}
 	if stats := p.Stats(); stats.Processed != 0 || stats.Failed != 1 {
 		t.Errorf("Stats = %+v, want processed=0 failed=1", stats)
 	}
@@ -225,7 +268,15 @@ func TestExecutorStopsRemainingTasksAfterShutdownDeadline(t *testing.T) {
 	acker := &fakeAcker{}
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
-	exec := NewExecutor(p, h, acker, logger, time.Second, state)
+	exec := NewExecutor(ExecutorOptions{
+		Partition:      p,
+		Handler:        h,
+		Acker:          acker,
+		DLQ:            &fakeDLQ{},
+		Logger:         logger,
+		MessageTimeout: time.Second,
+		State:          state,
+	})
 	exec.Run(context.Background())
 
 	if got := calls.Load(); got != 1 {
@@ -252,9 +303,19 @@ func TestExecutorPipelineCancelDropsBufferedTasks(t *testing.T) {
 	})
 
 	acker := &fakeAcker{}
+	dlq := &fakeDLQ{}
 	state := &ShutdownState{}
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
-	exec := NewExecutor(p, h, acker, logger, time.Second, state)
+	exec := NewExecutor(ExecutorOptions{
+		Partition:      p,
+		Handler:        h,
+		Acker:          acker,
+		DLQ:            dlq,
+		Logger:         logger,
+		MessageTimeout: time.Second,
+		State:          state,
+		DLQName:        "test.dlq",
+	})
 
 	done := make(chan struct{})
 	go func() {
@@ -281,6 +342,9 @@ func TestExecutorPipelineCancelDropsBufferedTasks(t *testing.T) {
 	}
 	if got := acker.snapshot(); len(got) != 0 {
 		t.Errorf("ack records = %+v, want none after pipeline cancellation", got)
+	}
+	if calls := dlq.snapshot(); len(calls) != 0 {
+		t.Errorf("dlq calls = %d, want 0 after pipeline cancellation", len(calls))
 	}
 	stats := p.Stats()
 	if stats.Processed != 0 || stats.Failed != 0 {

@@ -2,6 +2,7 @@ package message
 
 import (
 	"bytes"
+	"encoding/hex"
 	"testing"
 	"time"
 )
@@ -30,5 +31,28 @@ func TestMessageFields(t *testing.T) {
 	}
 	if !msg.ReceivedAt.Equal(receivedAt) {
 		t.Errorf("ReceivedAt = %v, want %v", msg.ReceivedAt, receivedAt)
+	}
+}
+
+func TestDeriveMessageID(t *testing.T) {
+	payload := []byte(`{"order_id":"ORDER-1","num":2}`)
+
+	first := DeriveMessageID("ORDER-1", payload)
+	second := DeriveMessageID("ORDER-1", payload)
+	if first != second {
+		t.Fatalf("DeriveMessageID not deterministic: %q != %q", first, second)
+	}
+	if len(first) != 64 {
+		t.Errorf("DeriveMessageID length = %d, want 64 (sha256 hex)", len(first))
+	}
+	if _, err := hex.DecodeString(first); err != nil {
+		t.Errorf("DeriveMessageID = %q is not hex: %v", first, err)
+	}
+
+	if got := DeriveMessageID("ORDER-2", payload); got == first {
+		t.Errorf("DeriveMessageID for different business_id = %q, want different from %q", got, first)
+	}
+	if got := DeriveMessageID("ORDER-1", []byte(`{"order_id":"ORDER-1","num":3}`)); got == first {
+		t.Errorf("DeriveMessageID for different payload = %q, want different from %q", got, first)
 	}
 }

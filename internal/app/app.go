@@ -9,12 +9,14 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+	"gorm.io/gorm"
 
 	"github.com/HeRedBo/go-mq-consumer/internal/config"
 	"github.com/HeRedBo/go-mq-consumer/internal/consumer"
 	"github.com/HeRedBo/go-mq-consumer/internal/handler"
 	"github.com/HeRedBo/go-mq-consumer/internal/observability"
 	"github.com/HeRedBo/go-mq-consumer/internal/rabbitmq"
+	"github.com/HeRedBo/go-mq-consumer/internal/repository"
 )
 
 // Run 加载配置、连接 RabbitMQ 并启动按 business_id 分区的消费循环。
@@ -35,6 +37,11 @@ func Run(ctx context.Context, configPath string, stdout, stderr io.Writer) error
 		logger.Error("invalid app.shutdown_timeout", "error", err)
 		return fmt.Errorf("parse app.shutdown_timeout: %w", err)
 	}
+	messageTimeout, err := time.ParseDuration(cfg.Consumer.MessageTimeout)
+	if err != nil {
+		logger.Error("invalid consumer.message_timeout", "error", err)
+		return fmt.Errorf("parse consumer.message_timeout: %w", err)
+	}
 
 	logger.Info("consumer starting",
 		"app", cfg.App.Name,
@@ -42,6 +49,7 @@ func Run(ctx context.Context, configPath string, stdout, stderr io.Writer) error
 		"queue", cfg.RabbitMQ.Queue,
 		"prefetch", cfg.Consumer.Prefetch,
 		"partition_count", cfg.Consumer.PartitionCount,
+		"message_timeout", cfg.Consumer.MessageTimeout,
 	)
 
 	conn, err := rabbitmq.Connect(cfg.RabbitMQ)
@@ -57,26 +65,37 @@ func Run(ctx context.Context, configPath string, stdout, stderr io.Writer) error
 		return fmt.Errorf("open rabbitmq channel: %w", err)
 	}
 
-	if err := rabbitmq.DeclareQueue(ch, cfg.RabbitMQ.Queue); err != nil {
-		logger.Error("failed to declare queue", "queue", cfg.RabbitMQ.Queue, "error", err)
+	if err := rabbitmq.DeclareQueues(ch, cfg.RabbitMQ.Queue); err != nil {
+		logger.Error("failed to declare queues", "queue", cfg.RabbitMQ.Queue, "error", err)
 		closeChannel(ch, logger)
 		closeConnection(conn, logger)
 		return err
 	}
 
-	h := handler.NewLogHandler(logger)
+	db, err := repository.Open(cfg.MySQL.DSN)
+	if err != nil {
+		logger.Error("failed to connect mysql", "error", err)
+		closeChannel(ch, logger)
+		closeConnection(conn, logger)
+		return err
+	}
+
+	repo := repository.NewOrderRepository()
+	h := handler.NewOrderSyncHandler(db, repo, logger)
 	c, err := consumer.New(consumer.Options{
 		Channel:         ch,
 		Connection:      conn,
 		Queue:           cfg.RabbitMQ.Queue,
 		PartitionCount:  cfg.Consumer.PartitionCount,
 		Prefetch:        cfg.Consumer.Prefetch,
+		MessageTimeout:  messageTimeout,
 		ShutdownTimeout: shutdownTimeout,
 		Logger:          logger,
 		Handler:         h,
 	})
 	if err != nil {
 		logger.Error("failed to create consumer", "error", err)
+		closeDB(db, logger)
 		closeChannel(ch, logger)
 		closeConnection(conn, logger)
 		return err
@@ -89,10 +108,17 @@ func Run(ctx context.Context, configPath string, stdout, stderr io.Writer) error
 		logger.Info("consumer stopped")
 	}
 
+	closeDB(db, logger)
 	closeChannel(ch, logger)
 	closeConnection(conn, logger)
 
 	return runErr
+}
+
+func closeDB(db *gorm.DB, logger *slog.Logger) {
+	if err := repository.Close(db); err != nil {
+		logger.Warn("failed to close mysql", "error", err)
+	}
 }
 
 func closeChannel(ch *amqp.Channel, logger *slog.Logger) {

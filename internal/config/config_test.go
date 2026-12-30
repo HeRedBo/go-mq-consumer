@@ -23,6 +23,7 @@ type validOptions struct {
 	dsn             string
 	partitionCount  int
 	prefetch        int
+	messageTimeout  string
 }
 
 func defaultOptions() validOptions {
@@ -41,6 +42,7 @@ func defaultOptions() validOptions {
 		dsn:             "user:password@tcp(127.0.0.1:3306)/go_mq_consumer?charset=utf8mb4&parseTime=true&loc=Local",
 		partitionCount:  64,
 		prefetch:        200,
+		messageTimeout:  "5s",
 	}
 }
 
@@ -64,7 +66,8 @@ mysql:
 consumer:
   partition_count: %d
   prefetch: %d
-`, o.name, o.env, o.shutdownTimeout, o.level, o.format, o.host, o.port, o.vhost, o.username, o.password, o.queue, o.dsn, o.partitionCount, o.prefetch)
+  message_timeout: %q
+`, o.name, o.env, o.shutdownTimeout, o.level, o.format, o.host, o.port, o.vhost, o.username, o.password, o.queue, o.dsn, o.partitionCount, o.prefetch, o.messageTimeout)
 }
 
 func writeTempConfig(t *testing.T, content string) string {
@@ -85,6 +88,7 @@ func TestLoadValidConfig(t *testing.T) {
 	o.port = 5673
 	o.partitionCount = 32
 	o.prefetch = 100
+	o.messageTimeout = "3s"
 
 	cfg, err := Load(writeTempConfig(t, o.yaml()))
 	if err != nil {
@@ -111,8 +115,8 @@ func TestLoadValidConfig(t *testing.T) {
 	if cfg.MySQL.DSN != o.dsn {
 		t.Errorf("MySQL.DSN = %q, want %q", cfg.MySQL.DSN, o.dsn)
 	}
-	if cfg.Consumer.PartitionCount != 32 || cfg.Consumer.Prefetch != 100 {
-		t.Errorf("Consumer = %+v, want partition_count=32 prefetch=100", cfg.Consumer)
+	if cfg.Consumer.PartitionCount != 32 || cfg.Consumer.Prefetch != 100 || cfg.Consumer.MessageTimeout != "3s" {
+		t.Errorf("Consumer = %+v, want partition_count=32 prefetch=100 message_timeout=3s", cfg.Consumer)
 	}
 }
 
@@ -191,6 +195,7 @@ func TestLoadMissingRequiredFieldsAggregated(t *testing.T) {
 		"mysql.dsn is required",
 		"consumer.partition_count must be at least 1",
 		"consumer.prefetch must be at least 1",
+		"consumer.message_timeout is required",
 	}
 	for _, want := range wantErrors {
 		if !strings.Contains(err.Error(), want) {
@@ -289,6 +294,26 @@ func TestLoadInvalidValues(t *testing.T) {
 			name:    "empty mysql dsn",
 			mutate:  func(o *validOptions) { o.dsn = "" },
 			wantErr: "mysql.dsn is required",
+		},
+		{
+			name:    "invalid message timeout",
+			mutate:  func(o *validOptions) { o.messageTimeout = "abc" },
+			wantErr: "consumer.message_timeout must be a valid duration",
+		},
+		{
+			name:    "message timeout without unit",
+			mutate:  func(o *validOptions) { o.messageTimeout = "5" },
+			wantErr: "consumer.message_timeout must be a valid duration",
+		},
+		{
+			name:    "zero message timeout",
+			mutate:  func(o *validOptions) { o.messageTimeout = "0s" },
+			wantErr: "consumer.message_timeout must be greater than 0",
+		},
+		{
+			name:    "negative message timeout",
+			mutate:  func(o *validOptions) { o.messageTimeout = "-1s" },
+			wantErr: "consumer.message_timeout must be greater than 0",
 		},
 	}
 

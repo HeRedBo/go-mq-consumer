@@ -13,7 +13,8 @@ rabbitmq:
   password: guest
   queue: go_mq_order_test_queue # 本地测试队列，生产队列名待确认
 mysql:
-  dsn: user:password@tcp(127.0.0.1:3306)/go_mq_consumer?charset=utf8mb4&parseTime=true&loc=Local
+  dsn: root:admin123@tcp(127.0.0.1:3306)/go_mq_consumer?charset=utf8mb4&parseTime=true&loc=Local
 consumer:
   partition_count: 64
   prefetch: 200
+  message_timeout: 5s

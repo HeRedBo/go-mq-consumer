@@ -60,6 +60,13 @@ func (c *Config) Validate() error {
 	if c.Consumer.Prefetch < 1 {
 		add("consumer.prefetch must be at least 1")
 	}
+	if strings.TrimSpace(c.Consumer.MessageTimeout) == "" {
+		add("consumer.message_timeout is required")
+	} else if d, err := time.ParseDuration(c.Consumer.MessageTimeout); err != nil {
+		add("consumer.message_timeout must be a valid duration")
+	} else if d <= 0 {
+		add("consumer.message_timeout must be greater than 0")
+	}
 
 	if len(errs) > 0 {
 		return errors.Join(errs...)

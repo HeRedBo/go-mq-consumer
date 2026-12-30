@@ -52,6 +52,8 @@ type MySQLConfig struct {
 type ConsumerConfig struct {
 	PartitionCount int `yaml:"partition_count"`
 	Prefetch       int `yaml:"prefetch"`
+	// MessageTimeout 是单条消息处理总超时，格式为 Go duration（如 5s）。
+	MessageTimeout string `yaml:"message_timeout"`
 }
 
 // Load 从 path 读取 YAML 配置并执行校验。
